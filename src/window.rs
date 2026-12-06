@@ -1,0 +1,457 @@
+//! The Win32 overlay window: a layered, topmost, non-activating popup whose
+//! pixels (including per-pixel alpha) come from `UpdateLayeredWindow`.
+//!
+//! The window is a fixed-size transparent canvas, big enough for the expanded
+//! island plus spring overshoot. The island is drawn inside it, hugging the
+//! anchored edges. Transparent pixels are click-through, so only the island
+//! itself takes the mouse. While a spring is moving, the loop renders one frame
+//! per display refresh (`DwmFlush`). Once it settles, the loop sleeps in
+//! `GetMessageW`, using no CPU.
+
+use crate::anim::shape::{self, IslandShape, Mode};
+use crate::config::Config;
+use crate::placement::{self, Anchor, Rect};
+use crate::render::{self, IslandRect};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::time::Instant;
+use tiny_skia::Pixmap;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Error, Result, w};
+
+/// Ctrl+Alt+I: cycle idle → compact → expanded (debug until real activities land).
+const HOTKEY_MODE: i32 = 1;
+/// Ctrl+Alt+P: cycle the six screen positions.
+const HOTKEY_ANCHOR: i32 = 2;
+
+/// Not exported by the `windows` crate's WindowsAndMessaging module.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// Collapse an expanded island this long after the cursor leaves it.
+const COLLAPSE_TIMER: usize = 1;
+const COLLAPSE_AFTER_MS: u32 = 2500;
+
+/// The window canvas on screen, in physical pixels.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    dpi: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// A 32-bit top-down DIB selected into a memory DC, reused across frames.
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl Surface {
+    fn new(w: i32, h: i32) -> Result<Surface> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(Error::from_win32());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // negative = top-down rows, matching tiny-skia
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            let old = SelectObject(dc, bitmap.into());
+            Ok(Surface { dc, bitmap, old, bits: bits as *mut u8, w, h })
+        }
+    }
+
+    fn pixels(&mut self) -> &mut [u8] {
+        // SAFETY: the DIB owns w*h*4 bytes for as long as `bitmap` lives.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+struct App {
+    hwnd: HWND,
+    config: Config,
+    anchor: Anchor,
+    /// What the island is showing right now.
+    mode: Mode,
+    /// What it falls back to when an expanded view closes.
+    resting: Mode,
+    hovered: bool,
+    shape: IslandShape,
+    layout: Option<Layout>,
+    pixmap: Option<Pixmap>,
+    surface: Option<Surface>,
+    /// A frame must be presented even if nothing is moving (e.g. after relayout).
+    dirty: bool,
+    last_tick: Option<Instant>,
+}
+
+impl App {
+    fn busy(&self) -> bool {
+        self.dirty || !self.shape.settled()
+    }
+
+    fn retarget(&mut self) {
+        let (w, h) = shape::size_for(self.mode, self.config.width, self.config.height, self.hovered);
+        self.shape.set_target(w, h);
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        if mode != Mode::Expanded {
+            self.resting = mode;
+        }
+        self.retarget();
+    }
+}
+
+thread_local! {
+    // Never hold this borrow across a Win32 call that can re-enter `wndproc`.
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the app state, if it exists and isn't already borrowed.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        guard.as_mut().map(f)
+    })
+}
+
+pub fn run(config: Config) -> Result<()> {
+    unsafe {
+        // Physical-pixel coordinates and crisp rendering on every monitor.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = w!("IslandOverlay");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_HAND)?,
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(Error::from_win32());
+        }
+
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class,
+            w!("Island"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+
+        let shape = IslandShape::new(config.width, config.height);
+        APP.with(|a| {
+            *a.borrow_mut() = Some(App {
+                hwnd,
+                anchor: config.anchor,
+                config,
+                mode: Mode::Idle,
+                resting: Mode::Idle,
+                hovered: false,
+                shape,
+                layout: None,
+                pixmap: None,
+                surface: None,
+                dirty: true,
+                last_tick: None,
+            })
+        });
+
+        relayout()?;
+        frame()?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        for (id, key, name) in [(HOTKEY_MODE, 'I', "Ctrl+Alt+I"), (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P")] {
+            if let Err(e) =
+                RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key as u32)
+            {
+                eprintln!("island: could not register {name} (in use by another app?): {e}");
+            }
+        }
+
+        let mut msg = MSG::default();
+        loop {
+            if with_app(|a| a.busy()).unwrap_or(false) {
+                // Animating: drain input, render, then wait for the next vblank.
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return Ok(());
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                report(frame());
+                let _ = DwmFlush();
+            } else {
+                // At rest: sleep until something happens.
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    return Ok(());
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// Work area and DPI of the primary monitor (multi-monitor comes in M9).
+fn primary_monitor() -> Result<(Rect, u32)> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return Err(Error::from_win32());
+        }
+        let (mut dpi, mut dpi_y) = (96u32, 96u32);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
+        let r = info.rcWork;
+        Ok((Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, dpi))
+    }
+}
+
+/// Recompute where the canvas sits (after DPI, display, taskbar or anchor
+/// changes) and reallocate the pixel buffers if its size changed.
+fn relayout() -> Result<()> {
+    let (work, dpi) = primary_monitor()?;
+    let Some((cfg, anchor, old)) = with_app(|a| (a.config.clone(), a.anchor, a.layout)) else {
+        return Ok(());
+    };
+
+    let (cw_dip, ch_dip) = shape::canvas_size(cfg.width, cfg.height);
+    let (cw, ch) = (placement::scale(cw_dip, dpi), placement::scale(ch_dip, dpi));
+    let (x, y) = placement::place(anchor, work, cw, ch, placement::scale(cfg.margin, dpi));
+
+    let resized = old.is_none_or(|l| l.w != cw || l.h != ch);
+    let surface = if resized { Some(Surface::new(cw, ch)?) } else { None };
+
+    with_app(|a| {
+        a.layout = Some(Layout { dpi, x, y, w: cw, h: ch });
+        if let Some(s) = surface {
+            a.surface = Some(s);
+            a.pixmap = Pixmap::new(cw as u32, ch as u32);
+        }
+        a.dirty = true;
+    });
+    Ok(())
+}
+
+/// Advance the springs, draw, and present one frame.
+fn frame() -> Result<()> {
+    let job = with_app(|app| {
+        let layout = app.layout?;
+        let now = Instant::now();
+        let dt = app.last_tick.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32());
+        app.shape.step(dt);
+        let settled = app.shape.settled();
+        if settled {
+            app.shape.snap();
+            app.last_tick = None;
+        } else {
+            app.last_tick = Some(now);
+        }
+        app.dirty = false;
+
+        let s = layout.dpi as f32 / 96.0;
+        let (cw, ch) = (layout.w as f32, layout.h as f32);
+        let (wd, hd) = app.shape.size();
+        let (w, h) = ((wd * s).min(cw), (hd * s).min(ch));
+        let (x, y) = placement::inner_offset(app.anchor, cw, ch, w, h);
+        // Sub-pixel while moving for smoothness; whole pixels at rest for crisp edges.
+        let rect = if settled {
+            IslandRect { x: x.round(), y: y.round(), w: w.round(), h: h.round() }
+        } else {
+            IslandRect { x, y, w, h }
+        };
+
+        let pixmap = app.pixmap.as_mut()?;
+        render::draw_frame(pixmap, rect, app.config.corner_radius * s, app.config.border, s);
+        let surface = app.surface.as_mut()?;
+        render::to_bgra(pixmap, surface.pixels());
+        Some((app.hwnd, surface.dc, layout))
+    })
+    .flatten();
+
+    let Some((hwnd, dc, layout)) = job else {
+        return Ok(());
+    };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&POINT { x: layout.x, y: layout.y }),
+            Some(&SIZE { cx: layout.w, cy: layout.h }),
+            Some(dc),
+            Some(&POINT { x: 0, y: 0 }),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+    }
+}
+
+fn report(result: Result<()>) {
+    if let Err(e) = result {
+        eprintln!("island: {e}");
+    }
+}
+
+fn cancel_collapse(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), COLLAPSE_TIMER);
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            cancel_collapse(hwnd);
+            let entered = with_app(|a| {
+                let entered = !a.hovered;
+                if entered {
+                    a.hovered = true;
+                    a.retarget();
+                }
+                entered
+            });
+            if entered == Some(true) {
+                // Ask for WM_MOUSELEAVE when the cursor leaves the island's pixels.
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let expanded = with_app(|a| {
+                a.hovered = false;
+                a.retarget();
+                a.mode == Mode::Expanded
+            });
+            if expanded == Some(true) {
+                unsafe { SetTimer(Some(hwnd), COLLAPSE_TIMER, COLLAPSE_AFTER_MS, None) };
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == COLLAPSE_TIMER => {
+            cancel_collapse(hwnd);
+            with_app(|a| {
+                let resting = a.resting;
+                a.set_mode(resting);
+            });
+            LRESULT(0)
+        }
+        // Click toggles the expanded view.
+        WM_LBUTTONUP => {
+            cancel_collapse(hwnd);
+            with_app(|a| {
+                let next = if a.mode == Mode::Expanded { a.resting } else { Mode::Expanded };
+                a.set_mode(next);
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            match wparam.0 as i32 {
+                HOTKEY_MODE => {
+                    cancel_collapse(hwnd);
+                    with_app(|a| {
+                        let next = a.mode.next();
+                        a.set_mode(next);
+                        eprintln!("island: mode -> {next:?}");
+                    });
+                }
+                HOTKEY_ANCHOR => {
+                    with_app(|a| {
+                        a.anchor = a.anchor.next();
+                        eprintln!("island: anchor -> {:?}", a.anchor);
+                    });
+                    report(relayout());
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        // Right-click quits (a tray menu replaces this in M9).
+        WM_RBUTTONUP => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        // Scaling, resolution or taskbar/work-area changes: re-layout.
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            report(relayout());
+            LRESULT(0)
+        }
+        // Clicking must never steal focus from the app you're using.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
