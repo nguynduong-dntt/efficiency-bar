@@ -1,11 +1,13 @@
 //! User configuration, stored at `%APPDATA%\island\config.toml`.
 
 use crate::placement::Anchor;
+use crate::theme::ThemeKind;
+use crate::theme::color::Rgba;
 use serde::Deserialize;
 use std::path::PathBuf;
 
 /// Written to disk the first time Island runs.
-const DEFAULT_TOML: &str = r#"# Island configuration. Sizes are in logical pixels (scaled with display DPI).
+const DEFAULT_TOML: &str = r##"# Island configuration. Sizes are in logical pixels (scaled with display DPI).
 
 # top-center | top-left | top-right | bottom-center | bottom-left | bottom-right
 anchor = "top-center"
@@ -22,7 +24,17 @@ corner_radius = 8
 
 # Subtle 1px hairline border, like Windows 11 flyouts.
 border = true
-"#;
+
+# opaque   - solid dark/light surface, follows Windows light/dark mode
+# blur     - acrylic: blurs whatever is behind the island
+# clear    - no fill, just an outline
+# solid    - the color below
+# adaptive - tinted from your wallpaper, with contrasting text
+theme = "opaque"
+
+# Fill for the "solid" theme: #RRGGBB, or #RRGGBBAA for transparency.
+color = "#2B5797"
+"##;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
@@ -33,6 +45,8 @@ pub struct Config {
     pub height: f32,
     pub corner_radius: f32,
     pub border: bool,
+    pub theme: ThemeKind,
+    pub color: Rgba,
 }
 
 impl Default for Config {
@@ -44,6 +58,8 @@ impl Default for Config {
             height: 36.0,
             corner_radius: 8.0,
             border: true,
+            theme: ThemeKind::Opaque,
+            color: Rgba::rgb(0x2B, 0x57, 0x97),
         }
     }
 }
@@ -114,6 +130,15 @@ mod tests {
         let cfg = parse("corner_radius = 99\nwidth = 1").unwrap();
         assert_eq!(cfg.corner_radius, 16.0);
         assert_eq!(cfg.width, 40.0);
+    }
+
+    #[test]
+    fn theme_and_color() {
+        let cfg = parse("theme = \"solid\"\ncolor = \"#FF8800\"").unwrap();
+        assert_eq!(cfg.theme, ThemeKind::Solid);
+        assert_eq!(cfg.color, Rgba::rgb(0xFF, 0x88, 0x00));
+        assert!(parse(r#"color = "orange""#).is_err());
+        assert!(parse(r#"theme = "glass""#).is_err());
     }
 
     #[test]

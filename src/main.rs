@@ -2,9 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod backdrop;
 mod config;
 mod placement;
 mod render;
+mod theme;
 mod window;
 
 fn main() {
@@ -14,7 +16,8 @@ fn main() {
     }
     eprintln!(
         "island: click to expand/collapse, right-click to quit\n\
-         island: Ctrl+Alt+I cycles idle/compact/expanded, Ctrl+Alt+P cycles positions"
+         island: Ctrl+Alt+I cycles idle/compact/expanded, Ctrl+Alt+P cycles positions,\n\
+         island: Ctrl+Alt+T cycles themes"
     );
 
     if let Err(e) = window::run(config) {

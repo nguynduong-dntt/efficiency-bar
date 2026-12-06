@@ -1,14 +1,11 @@
 //! CPU rendering of the island with tiny-skia.
 
+use crate::theme::Palette;
+use crate::theme::color::Rgba;
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-/// Opaque theme fill: near-black, like a Windows 11 dark flyout.
-const FILL: [u8; 4] = [18, 18, 18, 255];
-/// Hairline border: white at ~9% opacity.
-const BORDER: [u8; 4] = [255, 255, 255, 24];
-
-fn set_rgba(paint: &mut Paint, [r, g, b, a]: [u8; 4]) {
-    paint.set_color_rgba8(r, g, b, a);
+fn set_rgba(paint: &mut Paint, c: Rgba) {
+    paint.set_color_rgba8(c.r, c.g, c.b, c.a);
 }
 
 /// A rounded rectangle path. Corners are cubic Bézier quarter-circles.
@@ -40,9 +37,9 @@ pub struct IslandRect {
     pub h: f32,
 }
 
-/// Clear the canvas and draw the island. `radius` is in physical pixels;
-/// `scale` is DPI / 96.
-pub fn draw_frame(pm: &mut Pixmap, r: IslandRect, radius: f32, border: bool, scale: f32) {
+/// Clear the canvas and draw the island in the given theme colors.
+/// `radius` is in physical pixels; `scale` is DPI / 96.
+pub fn draw_frame(pm: &mut Pixmap, r: IslandRect, radius: f32, palette: &Palette, scale: f32) {
     pm.fill(tiny_skia::Color::TRANSPARENT);
     if r.w < 1.0 || r.h < 1.0 {
         return;
@@ -52,11 +49,11 @@ pub fn draw_frame(pm: &mut Pixmap, r: IslandRect, radius: f32, border: bool, sca
     paint.anti_alias = true;
 
     if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, radius) {
-        set_rgba(&mut paint, FILL);
+        set_rgba(&mut paint, palette.fill);
         pm.fill_path(&shape, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
-    if border {
+    if let Some(border) = palette.border {
         // Stroke centred half a line-width inside the edge so it isn't clipped.
         let width = scale.max(1.0);
         let inset = width / 2.0;
@@ -67,7 +64,7 @@ pub fn draw_frame(pm: &mut Pixmap, r: IslandRect, radius: f32, border: bool, sca
             r.h - width,
             (radius - inset).max(0.0),
         ) {
-            set_rgba(&mut paint, BORDER);
+            set_rgba(&mut paint, border);
             let stroke = Stroke { width, ..Stroke::default() };
             pm.stroke_path(&edge, &paint, &stroke, Transform::identity(), None);
         }
@@ -93,11 +90,20 @@ mod tests {
         pm.pixel(x, y).unwrap().alpha()
     }
 
+    fn opaque(border: bool) -> Palette {
+        Palette {
+            fill: Rgba::rgb(18, 18, 18),
+            border: border.then_some(Rgba::rgb(255, 255, 255).with_alpha(28)),
+            text: Rgba::rgb(255, 255, 255),
+            backdrop: None,
+        }
+    }
+
     #[test]
     fn corners_are_transparent_and_body_is_opaque() {
         let mut pm = Pixmap::new(300, 100).unwrap();
         let r = IslandRect { x: 50.0, y: 0.0, w: 200.0, h: 36.0 };
-        draw_frame(&mut pm, r, 8.0, true, 1.0);
+        draw_frame(&mut pm, r, 8.0, &opaque(true), 1.0);
         assert_eq!(alpha(&pm, 50, 0), 0);
         assert_eq!(alpha(&pm, 249, 0), 0);
         assert_eq!(alpha(&pm, 50, 35), 0);
@@ -113,8 +119,9 @@ mod tests {
     #[test]
     fn redraw_clears_previous_frame() {
         let mut pm = Pixmap::new(300, 100).unwrap();
-        draw_frame(&mut pm, IslandRect { x: 0.0, y: 0.0, w: 300.0, h: 100.0 }, 8.0, false, 1.0);
-        draw_frame(&mut pm, IslandRect { x: 100.0, y: 0.0, w: 100.0, h: 30.0 }, 8.0, false, 1.0);
+        let p = opaque(false);
+        draw_frame(&mut pm, IslandRect { x: 0.0, y: 0.0, w: 300.0, h: 100.0 }, 8.0, &p, 1.0);
+        draw_frame(&mut pm, IslandRect { x: 100.0, y: 0.0, w: 100.0, h: 30.0 }, 8.0, &p, 1.0);
         assert_eq!(alpha(&pm, 50, 80), 0);
     }
 

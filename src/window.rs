@@ -9,9 +9,12 @@
 //! `GetMessageW`, using no CPU.
 
 use crate::anim::shape::{self, IslandShape, Mode};
+use crate::backdrop::{self, Backdrop};
 use crate::config::Config;
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
+use crate::theme::adaptive::Wallpaper;
+use crate::theme::{self, Palette, ThemeKind, system};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::time::Instant;
@@ -29,9 +32,13 @@ use windows::core::{Error, Result, w};
 const HOTKEY_MODE: i32 = 1;
 /// Ctrl+Alt+P: cycle the six screen positions.
 const HOTKEY_ANCHOR: i32 = 2;
+/// Ctrl+Alt+T: cycle themes.
+const HOTKEY_THEME: i32 = 3;
 
-/// Not exported by the `windows` crate's WindowsAndMessaging module.
+// Not exported by the `windows` crate's WindowsAndMessaging module. Without
+// these, a `match` arm would silently bind a catch-all variable instead.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 
 /// Collapse an expanded island this long after the cursor leaves it.
 const COLLAPSE_TIMER: usize = 1;
@@ -40,6 +47,8 @@ const COLLAPSE_AFTER_MS: u32 = 2500;
 /// The window canvas on screen, in physical pixels.
 #[derive(Debug, Clone, Copy)]
 struct Layout {
+    /// The whole monitor (for mapping the wallpaper).
+    monitor: Rect,
     dpi: u32,
     x: i32,
     y: i32,
@@ -121,6 +130,19 @@ struct App {
     /// A frame must be presented even if nothing is moving (e.g. after relayout).
     dirty: bool,
     last_tick: Option<Instant>,
+    theme: ThemeKind,
+    palette: Palette,
+    wallpaper: Wallpaper,
+    /// Acrylic window for the Blur theme (None if it couldn't be created).
+    backdrop: Option<Backdrop>,
+    backdrop_shown: bool,
+}
+
+/// What to do with the backdrop window after a frame is drawn.
+enum BackdropOp {
+    Nothing,
+    Place(Backdrop, backdrop::Placement, bool),
+    Hide(Backdrop),
 }
 
 impl App {
@@ -173,6 +195,11 @@ pub fn run(config: Config) -> Result<()> {
             return Err(Error::from_win32());
         }
 
+        // Created first so it starts below the content window.
+        let backdrop = Backdrop::create(instance, config.corner_radius)
+            .inspect_err(|e| eprintln!("island: blur backdrop unavailable: {e}"))
+            .ok();
+
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class,
@@ -189,10 +216,25 @@ pub fn run(config: Config) -> Result<()> {
         )?;
 
         let shape = IslandShape::new(config.width, config.height);
+        let palette = theme::resolve(
+            config.theme,
+            &theme::Inputs {
+                dark: true,
+                accent: system::accent(),
+                solid: config.color,
+                wallpaper: None,
+                border: config.border,
+            },
+        );
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 hwnd,
                 anchor: config.anchor,
+                theme: config.theme,
+                palette,
+                wallpaper: Wallpaper::default(),
+                backdrop,
+                backdrop_shown: false,
                 config,
                 mode: Mode::Idle,
                 resting: Mode::Idle,
@@ -207,10 +249,15 @@ pub fn run(config: Config) -> Result<()> {
         });
 
         relayout()?;
+        refresh_theme();
         frame()?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        for (id, key, name) in [(HOTKEY_MODE, 'I', "Ctrl+Alt+I"), (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P")] {
+        for (id, key, name) in [
+            (HOTKEY_MODE, 'I', "Ctrl+Alt+I"),
+            (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P"),
+            (HOTKEY_THEME, 'T', "Ctrl+Alt+T"),
+        ] {
             if let Err(e) =
                 RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key as u32)
             {
@@ -243,8 +290,8 @@ pub fn run(config: Config) -> Result<()> {
     }
 }
 
-/// Work area and DPI of the primary monitor (multi-monitor comes in M9).
-fn primary_monitor() -> Result<(Rect, u32)> {
+/// Full rect, work area and DPI of the primary monitor (multi-monitor comes in M9).
+fn primary_monitor() -> Result<(Rect, Rect, u32)> {
     unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -256,15 +303,51 @@ fn primary_monitor() -> Result<(Rect, u32)> {
         }
         let (mut dpi, mut dpi_y) = (96u32, 96u32);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
-        let r = info.rcWork;
-        Ok((Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, dpi))
+        let rect = |r: RECT| Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        Ok((rect(info.rcMonitor), rect(info.rcWork), dpi))
+    }
+}
+
+/// Re-read dark mode, accent and wallpaper, and resolve the theme's colors.
+fn refresh_theme() {
+    let dark = system::dark_mode();
+    let accent = system::accent();
+    let result = with_app(|a| {
+        let wallpaper = match (a.theme, a.layout) {
+            (ThemeKind::Adaptive, Some(l)) => {
+                // Sample the area right around the resting island.
+                let (w, h) = shape::size_for(Mode::Idle, a.config.width, a.config.height, false);
+                let (w, h) = (placement::scale(w, l.dpi), placement::scale(h, l.dpi));
+                let (ox, oy) = placement::inner_offset(a.anchor, l.w as f32, l.h as f32, w as f32, h as f32);
+                let (x, y) = (l.x + ox as i32, l.y + oy as i32);
+                let region = Rect { left: x, top: y, right: x + w, bottom: y + h };
+                a.wallpaper.sample(l.monitor, region)
+            }
+            _ => None,
+        };
+        let inputs = theme::Inputs {
+            dark,
+            accent,
+            solid: a.config.color,
+            wallpaper,
+            border: a.config.border,
+        };
+        a.palette = theme::resolve(a.theme, &inputs);
+        a.dirty = true;
+        (a.backdrop, a.palette.backdrop)
+    });
+    // Apply the acrylic tint outside the borrow: it's a Win32 call.
+    if let Some((Some(backdrop), Some(tint))) = result {
+        if !backdrop.set_tint(tint) {
+            eprintln!("island: acrylic blur isn't supported on this Windows build");
+        }
     }
 }
 
 /// Recompute where the canvas sits (after DPI, display, taskbar or anchor
 /// changes) and reallocate the pixel buffers if its size changed.
 fn relayout() -> Result<()> {
-    let (work, dpi) = primary_monitor()?;
+    let (monitor, work, dpi) = primary_monitor()?;
     let Some((cfg, anchor, old)) = with_app(|a| (a.config.clone(), a.anchor, a.layout)) else {
         return Ok(());
     };
@@ -277,7 +360,7 @@ fn relayout() -> Result<()> {
     let surface = if resized { Some(Surface::new(cw, ch)?) } else { None };
 
     with_app(|a| {
-        a.layout = Some(Layout { dpi, x, y, w: cw, h: ch });
+        a.layout = Some(Layout { monitor, dpi, x, y, w: cw, h: ch });
         if let Some(s) = surface {
             a.surface = Some(s);
             a.pixmap = Pixmap::new(cw as u32, ch as u32);
@@ -315,17 +398,49 @@ fn frame() -> Result<()> {
             IslandRect { x, y, w, h }
         };
 
+        let radius = app.config.corner_radius * s;
         let pixmap = app.pixmap.as_mut()?;
-        render::draw_frame(pixmap, rect, app.config.corner_radius * s, app.config.border, s);
+        render::draw_frame(pixmap, rect, radius, &app.palette, s);
         let surface = app.surface.as_mut()?;
         render::to_bgra(pixmap, surface.pixels());
-        Some((app.hwnd, surface.dc, layout))
+
+        // Keep the acrylic backdrop tucked inside the island's edge, deep
+        // enough that DWM's rounded corners stay within the island's curve.
+        let op = match (app.backdrop, app.palette.backdrop.is_some()) {
+            (Some(bd), true) => {
+                let dwm_radius = backdrop::dwm_corner_radius(app.config.corner_radius) * s;
+                let inset = backdrop::corner_inset(radius, dwm_radius, s.max(1.0));
+                let (sx, sy) = (layout.x as f32 + rect.x, layout.y as f32 + rect.y);
+                let (x0, y0) = ((sx + inset).ceil() as i32, (sy + inset).ceil() as i32);
+                let (x1, y1) = ((sx + rect.w - inset).floor() as i32, (sy + rect.h - inset).floor() as i32);
+                let placement = backdrop::Placement {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                };
+                let show = !app.backdrop_shown;
+                app.backdrop_shown = true;
+                BackdropOp::Place(bd, placement, show)
+            }
+            (Some(bd), false) if app.backdrop_shown => {
+                app.backdrop_shown = false;
+                BackdropOp::Hide(bd)
+            }
+            _ => BackdropOp::Nothing,
+        };
+        Some((app.hwnd, surface.dc, layout, op))
     })
     .flatten();
 
-    let Some((hwnd, dc, layout)) = job else {
+    let Some((hwnd, dc, layout, op)) = job else {
         return Ok(());
     };
+    match op {
+        BackdropOp::Place(bd, placement, show) => bd.place(hwnd, placement, show),
+        BackdropOp::Hide(bd) => bd.hide(),
+        BackdropOp::Nothing => {}
+    }
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -429,6 +544,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         eprintln!("island: anchor -> {:?}", a.anchor);
                     });
                     report(relayout());
+                    refresh_theme();
+                }
+                HOTKEY_THEME => {
+                    with_app(|a| {
+                        a.theme = a.theme.next();
+                        eprintln!("island: theme -> {:?}", a.theme);
+                    });
+                    refresh_theme();
                 }
                 _ => {}
             }
@@ -441,9 +564,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             LRESULT(0)
         }
-        // Scaling, resolution or taskbar/work-area changes: re-layout.
-        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+        // Scaling, resolution, taskbar/work-area, light/dark mode, wallpaper
+        // or accent changes: re-layout and re-resolve the theme.
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             report(relayout());
+            refresh_theme();
             LRESULT(0)
         }
         // Clicking must never steal focus from the app you're using.
