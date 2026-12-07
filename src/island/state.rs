@@ -1,12 +1,19 @@
-//! What the island is doing: which activity is live, whether it's expanded,
-//! and what view to draw. Pure and clock-free (every call takes `now`).
+//! What the island is doing: which activities are live, which one wins the
+//! compact view, whether it's expanded, and what view to draw.
+//! Pure and clock-free (every call takes `now`).
+//!
+//! Compact priority: "Time's up" > music playing (with a running timer shown
+//! alongside) > timer > music paused within the last 30 s > nothing.
 
 use crate::anim::shape::Mode;
-use crate::sources::timer::Timer;
+use crate::sources::media::{Art, MediaCommand, MediaInfo};
+use crate::sources::timer::{Timer, format_clock};
 use std::time::{Duration, Instant};
 
 /// How long "Time's up" stays before dismissing itself.
 pub const ALERT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long paused music stays on the compact island.
+pub const PAUSED_LINGER: Duration = Duration::from_secs(30);
 
 /// Something the user asked for, by clicking the island or one of its buttons.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +28,37 @@ pub enum Action {
     AddMinute,
     Stop,
     Dismiss,
+    MediaToggle,
+    MediaNext,
+    MediaPrevious,
+    /// Switch the expanded card between music and timer.
+    FocusMedia,
+    FocusTimer,
+}
+
+/// The timer squeezed in beside music.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimerMini {
+    pub label: String,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaView {
+    pub compact: bool,
+    pub app: String,
+    pub title: String,
+    pub artist: String,
+    pub art: Option<Art>,
+    pub accent: Option<crate::theme::color::Rgba>,
+    pub playing: bool,
+    /// (fraction played, elapsed label, remaining label)
+    pub progress: Option<(f32, String, String)>,
+    pub can_prev: bool,
+    pub can_next: bool,
+    pub timer: Option<TimerMini>,
+    /// Seconds since start, drives the waveform animation.
+    pub t: f32,
 }
 
 /// A snapshot of what to draw. Recomputed every frame.
@@ -28,22 +66,32 @@ pub enum Action {
 pub enum View {
     /// Resting, nothing live.
     Empty,
-    /// Expanded with nothing live: quick-start buttons.
-    Picker,
-    Timer { label: String, ring: f32, running: bool, stopwatch: bool, compact: bool },
+    /// Expanded with no timer: quick-start buttons (and a way back to music).
+    Picker { media: bool },
+    Timer { label: String, ring: f32, running: bool, stopwatch: bool, compact: bool, media: bool },
     /// A countdown just finished.
     Done { compact: bool },
+    Media(MediaView),
 }
 
 impl View {
     /// Same layout (so a change is just new numbers, not a crossfade).
     pub fn same_kind(&self, other: &View) -> bool {
         match (self, other) {
-            (View::Empty, View::Empty) | (View::Picker, View::Picker) => true,
-            (View::Timer { compact: a, stopwatch: s, .. }, View::Timer { compact: b, stopwatch: t, .. }) => {
-                a == b && s == t
-            }
+            (View::Empty, View::Empty) => true,
+            (View::Picker { media: a }, View::Picker { media: b }) => a == b,
+            (
+                View::Timer { compact: a, stopwatch: s, media: m, .. },
+                View::Timer { compact: b, stopwatch: t, media: n, .. },
+            ) => a == b && s == t && m == n,
             (View::Done { compact: a }, View::Done { compact: b }) => a == b,
+            (View::Media(a), View::Media(b)) => {
+                a.compact == b.compact
+                    && a.timer.is_some() == b.timer.is_some()
+                    && a.progress.is_some() == b.progress.is_some()
+                    && a.title == b.title
+                    && a.art == b.art
+            }
             _ => false,
         }
     }
@@ -54,18 +102,52 @@ pub enum Event {
     TimerFinished,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Media,
+    Timer,
+}
+
+#[derive(Debug)]
 pub struct Island {
     timer: Option<Timer>,
     alert_since: Option<Instant>,
     expanded: bool,
+    media: Option<MediaInfo>,
+    /// When the music went from playing to paused.
+    paused_since: Option<Instant>,
+    focus: Focus,
+    epoch: Instant,
 }
 
 impl Island {
-    pub fn mode(&self) -> Mode {
+    pub fn new(now: Instant) -> Island {
+        Island {
+            timer: None,
+            alert_since: None,
+            expanded: false,
+            media: None,
+            paused_since: None,
+            focus: Focus::Media,
+            epoch: now,
+        }
+    }
+
+    fn music_playing(&self) -> bool {
+        self.media.as_ref().is_some_and(|m| m.playing)
+    }
+
+    /// Music worth showing on the compact island: playing, or paused recently.
+    fn music_live(&self, now: Instant) -> bool {
+        self.music_playing()
+            || (self.media.is_some()
+                && self.paused_since.is_some_and(|p| now.saturating_duration_since(p) < PAUSED_LINGER))
+    }
+
+    pub fn mode(&self, now: Instant) -> Mode {
         if self.expanded {
             Mode::Expanded
-        } else if self.timer.is_some() || self.alert_since.is_some() {
+        } else if self.alert_since.is_some() || self.timer.is_some() || self.music_live(now) {
             Mode::Compact
         } else {
             Mode::Idle
@@ -76,27 +158,75 @@ impl Island {
         self.expanded
     }
 
-    pub fn view(&self, now: Instant) -> View {
-        let compact = !self.expanded;
-        if self.alert_since.is_some() {
-            return View::Done { compact };
-        }
-        match &self.timer {
-            Some(t) => View::Timer {
-                label: t.label(now),
-                ring: t.ring(now),
-                running: t.running(),
-                stopwatch: t.is_stopwatch(),
-                compact,
-            },
-            None if self.expanded => View::Picker,
-            None => View::Empty,
+    fn timer_mini(&self, now: Instant) -> Option<TimerMini> {
+        self.timer.as_ref().map(|t| TimerMini { label: t.label(now), running: t.running() })
+    }
+
+    fn media_view(&self, m: &MediaInfo, compact: bool, now: Instant) -> View {
+        let progress = m.position(now).map(|(pos, end)| {
+            let frac = pos.as_secs_f32() / end.as_secs_f32().max(0.001);
+            let left = end.saturating_sub(pos);
+            (frac, format_clock(pos.as_secs()), format!("-{}", format_clock(left.as_secs())))
+        });
+        View::Media(MediaView {
+            compact,
+            app: m.app.clone(),
+            title: m.title.clone(),
+            artist: m.artist.clone(),
+            art: m.art.clone(),
+            accent: m.accent,
+            playing: m.playing,
+            progress,
+            can_prev: m.can_prev,
+            can_next: m.can_next,
+            timer: self.timer_mini(now),
+            t: now.saturating_duration_since(self.epoch).as_secs_f32(),
+        })
+    }
+
+    fn timer_view(&self, t: &Timer, compact: bool, now: Instant) -> View {
+        View::Timer {
+            label: t.label(now),
+            ring: t.ring(now),
+            running: t.running(),
+            stopwatch: t.is_stopwatch(),
+            compact,
+            media: self.media.is_some(),
         }
     }
 
-    pub fn handle(&mut self, action: Action, now: Instant) {
+    pub fn view(&self, now: Instant) -> View {
+        if self.alert_since.is_some() {
+            return View::Done { compact: !self.expanded };
+        }
+        if self.expanded {
+            return match (&self.media, &self.timer, self.focus) {
+                (Some(m), _, Focus::Media) => self.media_view(m, false, now),
+                (_, Some(t), _) => self.timer_view(t, false, now),
+                _ => View::Picker { media: self.media.is_some() },
+            };
+        }
+        match (&self.media, &self.timer) {
+            (Some(m), _) if m.playing => self.media_view(m, true, now),
+            (_, Some(t)) => self.timer_view(t, true, now),
+            (Some(m), None) if self.music_live(now) => self.media_view(m, true, now),
+            _ => View::Empty,
+        }
+    }
+
+    /// Apply a user action. Returns a command for the media player, if any.
+    pub fn handle(&mut self, action: Action, now: Instant) -> Option<MediaCommand> {
         match action {
-            Action::Expand => self.expanded = true,
+            Action::Expand => {
+                // Open on whatever the compact island was showing.
+                self.focus = match self.view(now) {
+                    View::Timer { .. } => Focus::Timer,
+                    View::Media(_) => Focus::Media,
+                    _ if self.media.is_some() => Focus::Media,
+                    _ => Focus::Timer,
+                };
+                self.expanded = true;
+            }
             Action::Collapse => self.expanded = false,
             Action::StartTimer(secs) => self.start(Timer::countdown(Duration::from_secs(secs), now)),
             Action::StartStopwatch => self.start(Timer::stopwatch(now)),
@@ -117,7 +247,19 @@ impl Island {
                 self.alert_since = None;
                 self.expanded = false;
             }
+            Action::MediaToggle => {
+                let m = self.media.as_mut()?;
+                // Flip immediately for instant feedback; the next poll confirms.
+                m.playing = !m.playing;
+                self.paused_since = (!m.playing).then_some(now);
+                return Some(MediaCommand::TogglePlayPause);
+            }
+            Action::MediaNext => return self.media.as_ref().map(|_| MediaCommand::Next),
+            Action::MediaPrevious => return self.media.as_ref().map(|_| MediaCommand::Previous),
+            Action::FocusMedia => self.focus = Focus::Media,
+            Action::FocusTimer => self.focus = Focus::Timer,
         }
+        None
     }
 
     fn start(&mut self, timer: Timer) {
@@ -126,14 +268,32 @@ impl Island {
         self.expanded = false;
     }
 
+    /// New state from the media worker (`None` = no media session).
+    pub fn set_media(&mut self, info: Option<MediaInfo>, now: Instant) {
+        let was_playing = self.music_playing();
+        match &info {
+            Some(m) if m.playing => self.paused_since = None,
+            Some(_) if was_playing => self.paused_since = Some(now),
+            Some(_) => {} // still paused (or first seen paused): keep the clock
+            None => self.paused_since = None,
+        }
+        self.media = info;
+    }
+
     /// "Time's up" waits for you; everything else collapses on its own.
     pub fn can_auto_collapse(&self) -> bool {
         self.alert_since.is_none()
     }
 
     /// Whether anything changes over time (so the clock must keep ticking).
-    pub fn needs_tick(&self) -> bool {
-        self.timer.is_some() || self.alert_since.is_some()
+    pub fn needs_tick(&self, now: Instant) -> bool {
+        self.timer.is_some() || self.alert_since.is_some() || self.music_live(now)
+    }
+
+    /// Whether something is animating continuously (waveform, progress bar),
+    /// so frames are needed at a smooth rate rather than a few per second.
+    pub fn animating(&self) -> bool {
+        self.music_playing() && self.alert_since.is_none()
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<Event> {
@@ -154,29 +314,48 @@ impl Island {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::media::Timeline;
 
     const fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
     }
 
+    fn song(playing: bool) -> MediaInfo {
+        MediaInfo {
+            app: "Spotify".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            playing,
+            art: None,
+            accent: None,
+            timeline: Some(Timeline { position: secs(30), end: secs(200), sampled: Instant::now() }),
+            can_prev: true,
+            can_next: true,
+        }
+    }
+
+    fn is_media(v: &View, compact: bool) -> bool {
+        matches!(v, View::Media(m) if m.compact == compact)
+    }
+
     #[test]
     fn idle_expands_to_picker() {
         let t0 = Instant::now();
-        let mut i = Island::default();
-        assert_eq!((i.mode(), i.view(t0)), (Mode::Idle, View::Empty));
+        let mut i = Island::new(t0);
+        assert_eq!((i.mode(t0), i.view(t0)), (Mode::Idle, View::Empty));
         i.handle(Action::Expand, t0);
-        assert_eq!((i.mode(), i.view(t0)), (Mode::Expanded, View::Picker));
+        assert_eq!((i.mode(t0), i.view(t0)), (Mode::Expanded, View::Picker { media: false }));
         i.handle(Action::Collapse, t0);
-        assert_eq!(i.mode(), Mode::Idle);
+        assert_eq!(i.mode(t0), Mode::Idle);
     }
 
     #[test]
     fn starting_a_timer_collapses_to_compact() {
         let t0 = Instant::now();
-        let mut i = Island::default();
+        let mut i = Island::new(t0);
         i.handle(Action::Expand, t0);
         i.handle(Action::StartTimer(300), t0);
-        assert_eq!(i.mode(), Mode::Compact);
+        assert_eq!(i.mode(t0), Mode::Compact);
         match i.view(t0 + secs(1)) {
             View::Timer { label, compact, running, .. } => {
                 assert_eq!(label, "4:59");
@@ -184,63 +363,146 @@ mod tests {
             }
             v => panic!("unexpected {v:?}"),
         }
-        assert!(i.needs_tick());
+        assert!(i.needs_tick(t0));
     }
 
     #[test]
     fn finishing_alerts_until_dismissed() {
         let t0 = Instant::now();
-        let mut i = Island::default();
+        let mut i = Island::new(t0);
         i.handle(Action::StartTimer(10), t0);
         assert_eq!(i.tick(t0 + secs(5)), None);
         assert_eq!(i.tick(t0 + secs(10)), Some(Event::TimerFinished));
         assert_eq!(i.view(t0 + secs(10)), View::Done { compact: false });
         assert!(!i.can_auto_collapse());
         i.handle(Action::Dismiss, t0 + secs(12));
-        assert_eq!((i.mode(), i.view(t0 + secs(12))), (Mode::Idle, View::Empty));
-        assert!(!i.needs_tick());
+        assert_eq!((i.mode(t0 + secs(12)), i.view(t0 + secs(12))), (Mode::Idle, View::Empty));
+        assert!(!i.needs_tick(t0 + secs(12)));
     }
 
     #[test]
     fn alert_times_out() {
         let t0 = Instant::now();
-        let mut i = Island::default();
+        let mut i = Island::new(t0);
         i.handle(Action::StartTimer(1), t0);
         i.tick(t0 + secs(1));
-        i.tick(t0 + secs(1) + ALERT_TIMEOUT);
-        assert_eq!(i.mode(), Mode::Idle);
+        let later = t0 + secs(1) + ALERT_TIMEOUT;
+        i.tick(later);
+        assert_eq!(i.mode(later), Mode::Idle);
     }
 
     #[test]
     fn add_minute_after_alert_restarts() {
         let t0 = Instant::now();
-        let mut i = Island::default();
+        let mut i = Island::new(t0);
         i.handle(Action::StartTimer(1), t0);
         i.tick(t0 + secs(1));
         i.handle(Action::AddMinute, t0 + secs(2));
         assert!(matches!(i.view(t0 + secs(2)), View::Timer { ref label, .. } if label == "1:00"));
-        assert_eq!(i.mode(), Mode::Compact);
+        assert_eq!(i.mode(t0 + secs(2)), Mode::Compact);
     }
 
     #[test]
     fn pause_and_stop() {
         let t0 = Instant::now();
-        let mut i = Island::default();
+        let mut i = Island::new(t0);
         i.handle(Action::StartStopwatch, t0);
         i.handle(Action::Expand, t0);
         i.handle(Action::PauseResume, t0 + secs(3));
         assert!(matches!(i.view(t0 + secs(50)), View::Timer { ref label, running: false, stopwatch: true, .. } if label == "0:03"));
         i.handle(Action::Stop, t0 + secs(50));
-        assert_eq!(i.mode(), Mode::Idle);
+        assert_eq!(i.mode(t0 + secs(50)), Mode::Idle);
+    }
+
+    #[test]
+    fn playing_music_shows_compact_and_animates() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_media(Some(song(true)), t0);
+        assert_eq!(i.mode(t0), Mode::Compact);
+        assert!(is_media(&i.view(t0), true));
+        assert!(i.animating());
+        i.handle(Action::Expand, t0);
+        assert!(is_media(&i.view(t0), false));
+    }
+
+    #[test]
+    fn paused_music_lingers_then_hides() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_media(Some(song(true)), t0);
+        i.set_media(Some(song(false)), t0 + secs(1));
+        assert!(!i.animating());
+        assert_eq!(i.mode(t0 + secs(10)), Mode::Compact);
+        // Later polls of the same paused session don't restart the clock.
+        i.set_media(Some(song(false)), t0 + secs(20));
+        assert_eq!(i.mode(t0 + secs(1) + PAUSED_LINGER), Mode::Idle);
+        // Still reachable from the expanded island.
+        i.handle(Action::Expand, t0 + secs(60));
+        assert!(is_media(&i.view(t0 + secs(60)), false));
+    }
+
+    #[test]
+    fn music_found_paused_at_startup_stays_hidden() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_media(Some(song(false)), t0);
+        assert_eq!(i.mode(t0), Mode::Idle);
+    }
+
+    #[test]
+    fn music_and_timer_share_the_compact_island() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.handle(Action::StartTimer(300), t0);
+        i.set_media(Some(song(true)), t0);
+        match i.view(t0 + secs(1)) {
+            View::Media(m) => assert_eq!(m.timer, Some(TimerMini { label: "4:59".into(), running: true })),
+            v => panic!("unexpected {v:?}"),
+        }
+        // Pausing the music hands the compact island back to the timer.
+        i.handle(Action::MediaToggle, t0 + secs(2));
+        assert!(matches!(i.view(t0 + secs(2)), View::Timer { compact: true, media: true, .. }));
+    }
+
+    #[test]
+    fn expanded_card_switches_between_music_and_timer() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_media(Some(song(true)), t0);
+        i.handle(Action::Expand, t0);
+        i.handle(Action::FocusTimer, t0);
+        assert_eq!(i.view(t0), View::Picker { media: true });
+        i.handle(Action::StartTimer(60), t0);
+        // Starting collapses; music still wins the compact view.
+        assert!(is_media(&i.view(t0), true));
+        i.handle(Action::Expand, t0);
+        i.handle(Action::FocusTimer, t0);
+        assert!(matches!(i.view(t0), View::Timer { compact: false, media: true, .. }));
+        i.handle(Action::FocusMedia, t0);
+        assert!(is_media(&i.view(t0), false));
+    }
+
+    #[test]
+    fn media_commands() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        assert_eq!(i.handle(Action::MediaToggle, t0), None); // no session
+        i.set_media(Some(song(true)), t0);
+        assert_eq!(i.handle(Action::MediaNext, t0), Some(MediaCommand::Next));
+        assert_eq!(i.handle(Action::MediaPrevious, t0), Some(MediaCommand::Previous));
+        assert_eq!(i.handle(Action::MediaToggle, t0), Some(MediaCommand::TogglePlayPause));
+        // Optimistically paused right away.
+        assert!(matches!(i.view(t0), View::Media(ref m) if !m.playing));
     }
 
     #[test]
     fn same_kind_ignores_numbers() {
-        let a = View::Timer { label: "1:00".into(), ring: 1.0, running: true, stopwatch: false, compact: true };
-        let b = View::Timer { label: "0:59".into(), ring: 0.9, running: false, stopwatch: false, compact: true };
-        let c = View::Timer { label: "0:59".into(), ring: 0.9, running: true, stopwatch: false, compact: false };
+        let a = View::Timer { label: "1:00".into(), ring: 1.0, running: true, stopwatch: false, compact: true, media: false };
+        let b = View::Timer { label: "0:59".into(), ring: 0.9, running: false, stopwatch: false, compact: true, media: false };
+        let c = View::Timer { label: "0:59".into(), ring: 0.9, running: true, stopwatch: false, compact: false, media: false };
         assert!(a.same_kind(&b));
         assert!(!a.same_kind(&c));
-        assert!(!View::Empty.same_kind(&View::Picker));
+        assert!(!View::Empty.same_kind(&View::Picker { media: false }));
     }
 }

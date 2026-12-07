@@ -1,10 +1,13 @@
 //! CPU rendering of the island with tiny-skia.
 
+use crate::sources::media::Art;
 use crate::text::TextRenderer;
 use crate::theme::Palette;
 use crate::theme::color::Rgba;
 use crate::ui::{Align, El, Glyph};
-use tiny_skia::{FillRule, LineCap, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    FillRule, FilterQuality, LineCap, Mask, Paint, Path, PathBuilder, Pattern, Pixmap, SpreadMode, Stroke, Transform,
+};
 
 fn set_rgba(paint: &mut Paint, c: Rgba) {
     paint.set_color_rgba8(c.r, c.g, c.b, c.a);
@@ -103,13 +106,74 @@ pub fn draw_content(
 
     for el in els {
         match el {
-            El::Text { x, cy, size, weight, text: s, color, align } => {
+            El::Text { x, cy, size, weight, text: s, color, align, max_w } => {
                 let x_align = match align {
                     Align::Left => 0.0,
                     Align::Right => 1.0,
                 };
                 let (px, py) = (r.x + x * scale, r.y + cy * scale);
+                let fitted;
+                let s = match max_w {
+                    Some(m) => {
+                        fitted = text.fit(s, size * scale, *weight, m * scale);
+                        &fitted
+                    }
+                    None => s,
+                };
                 text.draw(pm, mask, s, px, py, x_align, size * scale, *weight, fade(*color));
+            }
+            El::Image { rect, art, radius, placeholder } => {
+                let Some(tile) = rounded_rect(rect.x, rect.y, rect.w, rect.h, *radius) else { continue };
+                match art {
+                    Some(Art(img)) => {
+                        // Map the art's pixels onto the tile (in DIPs; `to_px` scales both).
+                        let fit = Transform::from_row(
+                            rect.w / img.width() as f32,
+                            0.0,
+                            0.0,
+                            rect.h / img.height() as f32,
+                            rect.x,
+                            rect.y,
+                        );
+                        let mut art_paint = Paint::default();
+                        art_paint.anti_alias = true;
+                        art_paint.shader =
+                            Pattern::new(Pixmap::as_ref(img), SpreadMode::Pad, FilterQuality::Bicubic, alpha.min(1.0), fit);
+                        pm.fill_path(&tile, &art_paint, FillRule::Winding, to_px, mask);
+                    }
+                    None => {
+                        set_rgba(&mut paint, fade(*placeholder));
+                        pm.fill_path(&tile, &paint, FillRule::Winding, to_px, mask);
+                    }
+                }
+            }
+            El::Bars { x, cy, h, t, playing, color } => {
+                set_rgba(&mut paint, fade(*color));
+                for i in 0..4 {
+                    let fi = i as f32;
+                    let amp = if *playing {
+                        0.3 + 0.7 * ((t * (5.1 + fi * 1.7) + fi * 1.3).sin().abs())
+                    } else {
+                        0.25
+                    };
+                    let bh = (h * amp).max(3.0);
+                    let bx = x + fi * 5.5;
+                    if let Some(bar) = rounded_rect(bx, cy - bh / 2.0, 3.0, bh, 1.5) {
+                        pm.fill_path(&bar, &paint, FillRule::Winding, to_px, mask);
+                    }
+                }
+            }
+            El::Progress { rect, frac, color, track } => {
+                let radius = rect.h / 2.0;
+                if let Some(full) = rounded_rect(rect.x, rect.y, rect.w, rect.h, radius) {
+                    set_rgba(&mut paint, fade(*track));
+                    pm.fill_path(&full, &paint, FillRule::Winding, to_px, mask);
+                }
+                let done = (rect.w * frac.clamp(0.0, 1.0)).max(rect.h);
+                if let Some(part) = rounded_rect(rect.x, rect.y, done, rect.h, radius) {
+                    set_rgba(&mut paint, fade(*color));
+                    pm.fill_path(&part, &paint, FillRule::Winding, to_px, mask);
+                }
             }
             El::Ring { cx, cy, r: radius, width, progress, color, track } => {
                 let stroke = Stroke { width: *width, line_cap: LineCap::Round, ..Stroke::default() };
@@ -123,14 +187,13 @@ pub fn draw_content(
                 }
             }
             El::Button { rect, fill, label, glyph, fg, .. } => {
-                let round = if (rect.w - rect.h).abs() < 0.5 { rect.w / 2.0 } else { 8.0 };
-                if let Some(shape) = rounded_rect(rect.x, rect.y, rect.w, rect.h, round) {
+                if let Some(shape) = rounded_rect(rect.x, rect.y, rect.w, rect.h, button_radius(rect.w, rect.h)) {
                     set_rgba(&mut paint, fade(*fill));
                     pm.fill_path(&shape, &paint, FillRule::Winding, to_px, mask);
                 }
                 let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
                 if let Some(g) = glyph {
-                    draw_glyph(pm, mask, *g, cx, cy, rect.h * 0.36, fade(*fg), to_px);
+                    draw_glyph(pm, mask, *g, cx, cy, rect.h * GLYPH_SCALE, fade(*fg), to_px);
                 }
                 if let Some(s) = label {
                     let (px, py) = (r.x + cx * scale, r.y + cy * scale);
@@ -139,6 +202,16 @@ pub fn draw_content(
             }
         }
     }
+}
+
+/// Glyph half-size as a fraction of its button's height: the icon spans
+/// about 44% of the button, leaving generous padding around it.
+const GLYPH_SCALE: f32 = 0.22;
+
+/// Corner radius for buttons: square icon buttons get Windows 11-style
+/// rounded corners (like the island itself), wide chips a fixed 8 DIPs.
+fn button_radius(w: f32, h: f32) -> f32 {
+    if (w - h).abs() < 0.5 { (h * 0.25).min(12.0) } else { 8.0 }
 }
 
 /// A clockwise arc from 12 o'clock covering `progress` of the circle,
@@ -181,6 +254,23 @@ fn draw_glyph(pm: &mut Pixmap, mask: Option<&Mask>, g: Glyph, cx: f32, cy: f32, 
                 if let Some(bar) = rounded_rect(x, cy - s, s * 0.5, s * 2.0, s * 0.15) {
                     pm.fill_path(&bar, &paint, FillRule::Winding, t, mask);
                 }
+            }
+        }
+        Glyph::Previous | Glyph::Next => {
+            // A triangle plus a bar, pointing left (previous) or right (next).
+            let dir = if g == Glyph::Next { 1.0 } else { -1.0 };
+            let k = s * 0.8;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - dir * k * 0.8, cy - k);
+            pb.line_to(cx + dir * k * 0.6, cy);
+            pb.line_to(cx - dir * k * 0.8, cy + k);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                pm.fill_path(&path, &paint, FillRule::Winding, t, mask);
+            }
+            let bar_x = if dir > 0.0 { cx + k * 0.6 } else { cx - k * 0.6 - k * 0.3 };
+            if let Some(bar) = rounded_rect(bar_x, cy - k, k * 0.3, k * 2.0, k * 0.1) {
+                pm.fill_path(&bar, &paint, FillRule::Winding, t, mask);
             }
         }
         Glyph::Close => {

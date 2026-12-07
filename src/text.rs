@@ -3,7 +3,11 @@
 
 use crate::theme::color::Rgba;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
+use std::collections::HashMap;
 use tiny_skia::{Mask, Pixmap};
+
+/// Fitted (truncated) strings remembered between frames.
+const FIT_CACHE_MAX: usize = 256;
 
 /// Windows 11's display face; cosmic-text falls back for missing glyphs.
 const FAMILY: &str = "Segoe UI Variable Display";
@@ -13,12 +17,41 @@ const LINE: f32 = 1.25;
 pub struct TextRenderer {
     fonts: FontSystem,
     cache: SwashCache,
+    /// (text, size bits, weight, max width bits) → fitted text.
+    fitted: HashMap<(String, u32, u16, u32), String>,
 }
 
 impl TextRenderer {
     /// Loads the system font database (takes a moment; do it once).
     pub fn new() -> TextRenderer {
-        TextRenderer { fonts: FontSystem::new(), cache: SwashCache::new() }
+        TextRenderer { fonts: FontSystem::new(), cache: SwashCache::new(), fitted: HashMap::new() }
+    }
+
+    /// `text`, shortened with "…" if needed to fit within `max_w` pixels.
+    pub fn fit(&mut self, text: &str, size: f32, weight: u16, max_w: f32) -> String {
+        let key = (text.to_string(), size.to_bits(), weight, max_w.to_bits());
+        if let Some(hit) = self.fitted.get(&key) {
+            return hit.clone();
+        }
+        let fitted = if Self::width(&self.shape(text, size, weight)) <= max_w {
+            text.to_string()
+        } else {
+            // Binary search the longest prefix (on char boundaries) that fits with "…".
+            let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            let (mut lo, mut hi) = (0usize, bounds.len());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let candidate = format!("{}…", text[..bounds[mid.min(bounds.len() - 1)]].trim_end());
+                let fits = mid < bounds.len() && Self::width(&self.shape(&candidate, size, weight)) <= max_w;
+                if fits { lo = mid } else { hi = mid - 1 }
+            }
+            if lo == 0 { "…".to_string() } else { format!("{}…", text[..bounds[lo]].trim_end()) }
+        };
+        if self.fitted.len() >= FIT_CACHE_MAX {
+            self.fitted.clear();
+        }
+        self.fitted.insert(key, fitted.clone());
+        fitted
     }
 
     fn shape(&mut self, text: &str, size: f32, weight: u16) -> Buffer {

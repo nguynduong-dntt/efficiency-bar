@@ -14,12 +14,14 @@ use crate::config::Config;
 use crate::island::state::{Action, Event, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
+use crate::sources::media::{self, MediaHandle, MediaInfo};
 use crate::text::TextRenderer;
 use crate::theme::adaptive::Wallpaper;
 use crate::theme::{self, Palette, ThemeKind, system};
 use crate::ui::{self, El};
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 use tiny_skia::Pixmap;
 use windows::Win32::Foundation::*;
@@ -46,9 +48,14 @@ const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const COLLAPSE_TIMER: usize = 1;
 const COLLAPSE_AFTER_MS: u32 = 2500;
 
-/// Refresh live content (timer digits, ring) while an activity is running.
+/// Refresh live content while an activity is running: smoothly (~30 fps)
+/// for the music waveform and progress bar, a few times a second otherwise.
 const TICK_TIMER: usize = 2;
 const TICK_MS: u32 = 250;
+const ANIMATE_MS: u32 = 33;
+
+/// Posted by the media worker when new now-playing state is queued.
+const WM_APP_MEDIA: u32 = WM_APP + 1;
 
 /// Content crossfade when the view changes, in seconds: the old content fades
 /// out quickly while the shape starts moving, the new content fades in as the
@@ -141,6 +148,11 @@ struct App {
     content: Vec<El>,
     content_rect: Option<(IslandRect, f32)>,
     text: TextRenderer,
+    /// Commands to, and updates from, the media worker thread.
+    media: Option<MediaHandle>,
+    media_rx: Option<Receiver<Option<MediaInfo>>>,
+    /// Current tick interval (0 = stopped), to avoid re-arming needlessly.
+    tick_ms: u32,
     hovered: bool,
     shape: IslandShape,
     layout: Option<Layout>,
@@ -170,7 +182,7 @@ impl App {
     }
 
     fn retarget(&mut self) {
-        let mode = self.island.mode();
+        let mode = self.island.mode(Instant::now());
         let (w, h) = shape::size_for(mode, self.config.width, self.config.height, self.hovered);
         self.shape.set_target(w, h);
     }
@@ -249,12 +261,15 @@ pub fn run(config: Config) -> Result<()> {
                 backdrop,
                 backdrop_shown: false,
                 config,
-                island: Island::default(),
+                island: Island::new(Instant::now()),
                 view: View::Empty,
                 fade_from: None,
                 content: Vec::new(),
                 content_rect: None,
                 text,
+                media: None,
+                media_rx: None,
+                tick_ms: 0,
                 hovered: false,
                 shape,
                 layout: None,
@@ -269,6 +284,16 @@ pub fn run(config: Config) -> Result<()> {
         refresh_theme();
         frame()?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        // Now-playing worker; it wakes us with WM_APP_MEDIA when state changes.
+        let hwnd_bits = hwnd.0 as isize;
+        let (handle, rx) = media::spawn(move || {
+            let _ = PostMessageW(Some(HWND(hwnd_bits as *mut c_void)), WM_APP_MEDIA, WPARAM(0), LPARAM(0));
+        });
+        with_app(|a| {
+            a.media = Some(handle);
+            a.media_rx = Some(rx);
+        });
 
         for (id, key, name) in [
             (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P"),
@@ -521,14 +546,33 @@ fn cancel_collapse(hwnd: HWND) {
     }
 }
 
-/// Run the content clock only while something live is on the island.
+/// Run the content clock only while something live is on the island, and
+/// only as fast as what's showing needs.
 fn sync_tick(hwnd: HWND) {
-    let needed = with_app(|a| a.island.needs_tick()).unwrap_or(false);
-    unsafe {
-        if needed {
-            SetTimer(Some(hwnd), TICK_TIMER, TICK_MS, None);
+    let change = with_app(|a| {
+        let now = Instant::now();
+        let want = if a.island.animating() {
+            ANIMATE_MS
+        } else if a.island.needs_tick(now) {
+            TICK_MS
         } else {
-            let _ = KillTimer(Some(hwnd), TICK_TIMER);
+            0
+        };
+        (want != a.tick_ms).then(|| {
+            a.tick_ms = want;
+            want
+        })
+    })
+    .flatten();
+    unsafe {
+        match change {
+            Some(0) => {
+                let _ = KillTimer(Some(hwnd), TICK_TIMER);
+            }
+            Some(ms) => {
+                SetTimer(Some(hwnd), TICK_TIMER, ms, None);
+            }
+            None => {}
         }
     }
 }
@@ -536,7 +580,11 @@ fn sync_tick(hwnd: HWND) {
 fn apply(hwnd: HWND, action: Action) {
     cancel_collapse(hwnd);
     with_app(|a| {
-        a.island.handle(action, Instant::now());
+        if let Some(command) = a.island.handle(action, Instant::now()) {
+            if let Some(media) = &a.media {
+                media.send(command);
+            }
+        }
         a.retarget();
         a.dirty = true;
     });
@@ -600,6 +648,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let _ = MessageBeep(MB_ICONASTERISK);
                 }
             }
+            sync_tick(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_MEDIA => {
+            with_app(|a| {
+                // Only the newest state matters.
+                let latest = a.media_rx.as_ref().and_then(|rx| rx.try_iter().last());
+                if let Some(info) = latest {
+                    a.island.set_media(info, Instant::now());
+                    a.retarget();
+                    a.dirty = true;
+                }
+            });
             sync_tick(hwnd);
             LRESULT(0)
         }
