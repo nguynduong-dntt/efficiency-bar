@@ -13,7 +13,8 @@ use crate::backdrop::{self, Backdrop};
 use crate::config::{self, Config, MonitorChoice};
 use crate::tray::{self, Command, MenuState, Tray};
 use crate::{autostart, clock, diag, fullscreen, open, watch};
-use crate::island::state::{Action, Event, Hud, Island, View};
+use crate::alarms;
+use crate::island::state::{Action, Effect, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
 use crate::sources::media::{self, MediaHandle, MediaInfo};
@@ -63,8 +64,10 @@ const INTRO_ROUND_AT: f32 = 0.75;
 const INTRO_ROUND_FOR: f32 = 0.35;
 const INTRO_END: f32 = INTRO_ROUND_AT + INTRO_ROUND_FOR;
 
-/// Updates the resting island's time when the minute changes.
+/// Updates the resting island's time (and checks alarms) when the minute changes.
 const CLOCK_TIMER: usize = 5;
+/// A ringing alarm beeps this often.
+const ALARM_BEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 const WM_TIMECHANGE_MSG: u32 = 0x001E;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
@@ -249,6 +252,10 @@ struct App {
     hidden: bool,
     /// When the startup animation began (None once it's over).
     intro: Option<Instant>,
+    /// When a ringing alarm last beeped.
+    last_beep: Option<Instant>,
+    /// The minute alarms were last checked for (so each rings once).
+    last_alarm_minute: Option<(u8, u8)>,
     /// Polling an auto-hiding taskbar's position.
     dock_polling: bool,
     /// A dock/undock was put off while the island was in use.
@@ -340,6 +347,9 @@ pub fn run(config: Config) -> Result<()> {
 
         // Starts as nothing; the startup animation grows it from a dot.
         let shape = IslandShape::new(0.0, 0.0);
+        let mut island = Island::new(Instant::now());
+        island.set_time_format(clock::format_hm);
+        island.set_alarms(alarms::from_config(&config.alarms));
         let text = TextRenderer::new();
         let palette = theme::resolve(
             config.theme,
@@ -364,7 +374,9 @@ pub fn run(config: Config) -> Result<()> {
                 backdrop,
                 backdrop_shown: false,
                 config,
-                island: Island::new(Instant::now()),
+                island,
+                last_beep: None,
+                last_alarm_minute: None,
                 view: View::Empty,
                 fade_from: None,
                 content: Vec::new(),
@@ -821,6 +833,9 @@ fn apply_config_file() {
     }
     with_app(|a| {
         a.config = new.clone();
+        if new.alarms != old.alarms {
+            a.island.set_alarms(alarms::from_config(&new.alarms));
+        }
         a.retarget();
     });
     if new.corner_radius != old.corner_radius {
@@ -1020,20 +1035,46 @@ fn cancel_collapse(hwnd: HWND) {
 /// Refresh the resting island's date and time, and wake again exactly when
 /// the minute changes (or stop, if the clock is turned off).
 fn update_clock(hwnd: HWND) {
-    let show = with_app(|a| {
+    let (hour, minute) = clock::hour_minute();
+    let (needed, ring) = with_app(|a| {
         let clock = a.config.show_clock.then(clock::now);
         a.island.set_clock(clock);
         a.dirty = true;
-        a.config.show_clock
+        // Ring any alarm due this minute (only once per minute).
+        let mut ring = false;
+        if a.last_alarm_minute != Some((hour, minute)) {
+            a.last_alarm_minute = Some((hour, minute));
+            let before = a.island.ringing();
+            if a.island.check_alarms(hour, minute, Instant::now()) == Some(Effect::SaveAlarms) {
+                save_alarms(a);
+            }
+            ring = a.island.ringing() && !before;
+            if ring {
+                a.retarget();
+            }
+        }
+        (a.config.show_clock || a.island.alarms_armed(), ring)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, false));
+    if ring {
+        diag::log("alarm ringing");
+        cancel_collapse(hwnd);
+        sync_tick(hwnd);
+    }
     unsafe {
-        if show {
+        if needed {
             SetTimer(Some(hwnd), CLOCK_TIMER, clock::ms_to_next_minute(), None);
         } else {
             let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
         }
     }
+}
+
+/// Write the island's alarm list back to the config file.
+fn save_alarms(a: &mut App) {
+    let list = a.island.alarms().to_vec();
+    a.config.alarms = list.iter().map(|al| al.to_config()).collect();
+    config::save("alarms", &alarms::to_toml(&list));
 }
 
 /// Run the content clock only while something live is on the island, and
@@ -1082,16 +1123,22 @@ fn apply(hwnd: HWND, action: Action) {
     let notice = with_app(|a| {
         let now = Instant::now();
         let notice = if opening { a.island.current_notice(now) } else { None };
-        if let Some(command) = a.island.handle(action, now) {
-            if let Some(media) = &a.media {
-                media.send(command);
+        match a.island.handle(action, now) {
+            Some(Effect::Media(command)) => {
+                if let Some(media) = &a.media {
+                    media.send(command);
+                }
             }
+            Some(Effect::SaveAlarms) => save_alarms(a),
+            None => {}
         }
         a.retarget();
         a.dirty = true;
         notice
     })
     .flatten();
+    // Alarms may have been switched on or off: (re)arm the minute check.
+    update_clock(hwnd);
     // Opening launches another app: do it outside the state borrow.
     if let Some(n) = notice {
         open::open(&n);
@@ -1201,7 +1248,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TICK_TIMER => {
-            let event = with_app(|a| {
+            let (event, beep) = with_app(|a| {
                 let now = Instant::now();
                 if a.hovered {
                     // Don't let a notification vanish while you're reaching for it.
@@ -1210,12 +1257,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let event = a.island.tick(now);
                 a.retarget();
                 a.dirty = true;
-                event
-            });
-            if event.flatten() == Some(Event::TimerFinished) {
+                // A ringing alarm beeps every couple of seconds until handled.
+                let beep = a.island.ringing() && a.last_beep.is_none_or(|t| now - t >= ALARM_BEEP_EVERY);
+                if beep {
+                    a.last_beep = Some(now);
+                }
+                (event, beep)
+            })
+            .unwrap_or((None, false));
+            if event.is_some() {
                 cancel_collapse(hwnd);
+            }
+            if event == Some(Event::TimerFinished) || beep {
                 unsafe {
-                    let _ = MessageBeep(MB_ICONASTERISK);
+                    let _ = MessageBeep(if beep { MB_ICONEXCLAMATION } else { MB_ICONASTERISK });
                 }
             }
             sync_tick(hwnd);

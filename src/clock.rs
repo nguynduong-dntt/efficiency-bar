@@ -29,6 +29,19 @@ fn time(t: &SYSTEMTIME) -> String {
     from_wide(&buf, n)
 }
 
+/// A time of day in the user's short time format ("7:30 AM" or "07:30").
+pub fn format_hm(hour: u8, minute: u8) -> String {
+    let t = SYSTEMTIME { wHour: hour as u16, wMinute: minute as u16, wYear: 2000, wMonth: 1, wDay: 1, ..Default::default() };
+    let s = time(&t);
+    if s.is_empty() { format!("{hour:02}:{minute:02}") } else { s }
+}
+
+/// The current local hour and minute.
+pub fn hour_minute() -> (u8, u8) {
+    let t = unsafe { GetLocalTime() };
+    (t.wHour as u8, t.wMinute as u8)
+}
+
 /// `n` includes the terminating NUL; 0 means the call failed.
 fn from_wide(buf: &[u16], n: i32) -> String {
     let len = (n.max(1) as usize - 1).min(buf.len());

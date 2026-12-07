@@ -2,7 +2,7 @@
 //! DIPs (0,0 = the island's top-left). Drawing and click hit-testing both use
 //! the same element list, so what you see is exactly what you can click.
 
-use crate::island::state::{Action, Hud, MediaView, View};
+use crate::island::state::{Action, AlarmEdit, AlarmRow, Hud, MediaView, PickerView, Tab, View};
 use crate::sources::media::Art;
 use crate::sources::notifications::Notice;
 use crate::theme::Palette;
@@ -48,13 +48,15 @@ pub enum Glyph {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
+    Center,
     Right,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum El {
     /// Text whose line box is vertically centered on `cy`; `x` is the left
-    /// or right edge depending on `align`. Truncated with "…" past `max_w`.
+    /// edge, center or right edge depending on `align`. Truncated with "…"
+    /// past `max_w`.
     Text { x: f32, cy: f32, size: f32, weight: u16, text: String, color: Rgba, align: Align, max_w: Option<f32> },
     /// A progress ring starting at 12 o'clock, filling clockwise.
     Ring { cx: f32, cy: f32, r: f32, width: f32, progress: f32, color: Rgba, track: Rgba },
@@ -122,6 +124,105 @@ fn round_button(x: f32, cy: f32, d: f32, fill: Rgba, glyph: Glyph, fg: Rgba, act
     El::Button { rect: R { x, y: cy - d / 2.0, w: d, h: d }, fill, label: None, glyph: Some(glyph), fg, action }
 }
 
+/// A labelled button of any size; `on` gives it the accent (selected) look.
+fn button(c: &Colors, r: R, label: &str, on: bool, action: Action) -> El {
+    let (fill, fg) = if on { (c.orange.with_alpha(55), c.orange) } else { (c.chip, c.fg) };
+    El::Button { rect: r, fill, label: Some(label.to_string()), glyph: None, fg, action }
+}
+
+/// Top of the content below the tab row.
+const TAB_Y: f32 = 14.0;
+const CONTENT_Y: f32 = TAB_Y + CHIP_H + 10.0;
+/// Alarm list rows.
+const ROW_H: f32 = 26.0;
+const ROW_STEP: f32 = 30.0;
+
+/// The Alarm / Timer / Stopwatch tools: a row of three tabs, then the tab.
+fn picker_layout(p: &PickerView, c: &Colors, w: f32) -> Vec<El> {
+    let gap = GRID_GAP;
+    // With music, a small ♪ square after the tabs goes back to the player.
+    let music = if p.media { CHIP_H + gap } else { 0.0 };
+    let tab_w = (w - 2.0 * PAD - music - 2.0 * gap) / 3.0;
+    let mut els = Vec::new();
+    for (i, (tab, label)) in [(Tab::Alarm, "Alarm"), (Tab::Timer, "Timer"), (Tab::Stopwatch, "Stopwatch")].into_iter().enumerate() {
+        let r = R { x: PAD + i as f32 * (tab_w + gap), y: TAB_Y, w: tab_w, h: CHIP_H };
+        els.push(button(c, r, label, p.tab == tab, Action::ShowTab(tab)));
+    }
+    if p.media {
+        let r = R { x: w - PAD - CHIP_H, y: TAB_Y, w: CHIP_H, h: CHIP_H };
+        els.push(button(c, r, "♪", false, Action::FocusMedia));
+    }
+    match (p.tab, &p.editing) {
+        (Tab::Timer, _) => timer_tab(p.custom_min, c, w, &mut els),
+        (Tab::Stopwatch, _) => {
+            els.push(text(PAD - 2.0, CONTENT_Y + 30.0, 40.0, 400, "0:00", c.dim, Align::Left));
+            let r = R { x: w - PAD - 110.0, y: CONTENT_Y + 15.0, w: 110.0, h: CHIP_H };
+            els.push(button(c, r, "Start", true, Action::StartStopwatch));
+        }
+        (Tab::Alarm, Some(edit)) => alarm_editor(edit, c, w, &mut els),
+        (Tab::Alarm, None) => alarm_list(&p.alarms, c, w, &mut els),
+    }
+    els
+}
+
+/// Presets, then a custom length: − 10 min +  …  Start.
+fn timer_tab(custom_min: u32, c: &Colors, w: f32, els: &mut Vec<El>) {
+    let gap = GRID_GAP;
+    let cw = (w - 2.0 * PAD - 3.0 * gap) / 4.0;
+    for (i, (label, secs)) in [("1 min", 60), ("5 min", 300), ("15 min", 900), ("25 min", 1500)].into_iter().enumerate() {
+        els.push(chip(c, PAD + i as f32 * (cw + gap), CONTENT_Y, cw, label, Action::StartTimer(secs)));
+    }
+    let y = CONTENT_Y + CHIP_H + gap;
+    els.push(button(c, R { x: PAD, y, w: CHIP_H, h: CHIP_H }, "−", false, Action::CustomLess));
+    let label_x = PAD + CHIP_H + 50.0;
+    els.push(text(label_x, y + CHIP_H / 2.0, 15.0, 600, &format!("{custom_min} min"), c.fg, Align::Center));
+    els.push(button(c, R { x: PAD + CHIP_H + 100.0, y, w: CHIP_H, h: CHIP_H }, "+", false, Action::CustomMore));
+    els.push(button(c, R { x: w - PAD - 90.0, y, w: 90.0, h: CHIP_H }, "Start", true, Action::StartCustom));
+}
+
+/// Up to three alarms (time, Once/Daily, On/Off, ✕), then "+ New alarm".
+fn alarm_list(rows: &[AlarmRow], c: &Colors, w: f32, els: &mut Vec<El>) {
+    let small = |x: f32, y: f32, bw: f32| R { x, y, w: bw, h: ROW_H };
+    for (i, row) in rows.iter().enumerate().take(crate::alarms::MAX_ALARMS) {
+        let y = CONTENT_Y + i as f32 * ROW_STEP;
+        let del_x = w - PAD - ROW_H;
+        let on_x = del_x - 6.0 - 52.0;
+        let rep_x = on_x - 6.0 - 64.0;
+        els.push(text(PAD, y + ROW_H / 2.0, 16.0, 600, &row.time, if row.on { c.fg } else { c.dim }, Align::Left));
+        els.push(button(c, small(rep_x, y, 64.0), if row.daily { "Daily" } else { "Once" }, false, Action::AlarmRepeatAt(i)));
+        els.push(button(c, small(on_x, y, 52.0), if row.on { "On" } else { "Off" }, row.on, Action::AlarmToggle(i)));
+        els.push(El::Button {
+            rect: small(del_x, y, ROW_H),
+            fill: c.chip,
+            label: None,
+            glyph: Some(Glyph::Close),
+            fg: c.fg,
+            action: Action::AlarmDelete(i),
+        });
+    }
+    if rows.len() < crate::alarms::MAX_ALARMS {
+        let y = CONTENT_Y + rows.len() as f32 * ROW_STEP;
+        els.push(button(c, small(PAD, y, 120.0), "+ New alarm", false, Action::AlarmNew));
+    }
+}
+
+/// Setting a new alarm: −1h +1h  7:30 AM  −5m +5m, then Once/Daily, Cancel, Save.
+fn alarm_editor(edit: &AlarmEdit, c: &Colors, w: f32, els: &mut Vec<El>) {
+    let bw = 44.0;
+    let y = CONTENT_Y + 4.0;
+    let r = |x: f32| R { x, y, w: bw, h: CHIP_H };
+    els.push(button(c, r(PAD), "−1h", false, Action::AlarmHour(-1)));
+    els.push(button(c, r(PAD + bw + 6.0), "+1h", false, Action::AlarmHour(1)));
+    els.push(text(w / 2.0, y + CHIP_H / 2.0, 24.0, 600, &edit.time, c.fg, Align::Center));
+    els.push(button(c, r(w - PAD - 2.0 * bw - 6.0), "−5m", false, Action::AlarmMinute(-5)));
+    els.push(button(c, r(w - PAD - bw), "+5m", false, Action::AlarmMinute(5)));
+    let y2 = y + CHIP_H + 18.0;
+    let r2 = |x: f32, bw: f32| R { x, y: y2, w: bw, h: CHIP_H };
+    els.push(button(c, r2(PAD, 90.0), if edit.daily { "Daily" } else { "Once" }, edit.daily, Action::AlarmRepeat));
+    els.push(button(c, r2(w - PAD - 80.0 - 8.0 - 80.0, 80.0), "Cancel", false, Action::AlarmCancel));
+    els.push(button(c, r2(w - PAD - 80.0, 80.0), "Save", true, Action::AlarmSave));
+}
+
 pub fn layout(view: &View, w: f32, h: f32, p: &Palette) -> Vec<El> {
     let c = Colors::new(p);
     let compact_ring = |progress, color| {
@@ -142,9 +243,9 @@ pub fn layout(view: &View, w: f32, h: f32, p: &Palette) -> Vec<El> {
             vec![compact_ring(*ring, color), text(w - 14.0, h / 2.0, 15.0, 600, label, color, Align::Right)]
         }
 
-        View::Done { compact: true } => vec![
+        View::Done { compact: true, alarm } => vec![
             compact_ring(1.0, c.orange),
-            text(w - 14.0, h / 2.0, 15.0, 600, "Done", c.orange, Align::Right),
+            text(w - 14.0, h / 2.0, 15.0, 600, if alarm.is_some() { "Alarm" } else { "Done" }, c.orange, Align::Right),
         ],
 
         View::Timer { label, running, stopwatch, compact: false, media, .. } => {
@@ -176,31 +277,21 @@ pub fn layout(view: &View, w: f32, h: f32, p: &Palette) -> Vec<El> {
             els
         }
 
-        View::Done { compact: false } => vec![
+        View::Done { compact: false, alarm: None } => vec![
             text(PAD, PAD + 8.0, 13.0, 400, "Timer", c.dim, Align::Left),
             text(PAD - 1.0, h / 2.0 - 2.0, 34.0, 600, "Time's up", c.orange, Align::Left),
             chip(&c, PAD, h - PAD - CHIP_H, 86.0, "Dismiss", Action::Dismiss),
             chip(&c, PAD + 86.0 + 8.0, h - PAD - CHIP_H, 76.0, "+1 min", Action::AddMinute),
         ],
 
-        View::Picker { media } => {
-            let mut els = vec![text(PAD, PAD + 8.0, 13.0, 400, "Start a timer", c.dim, Align::Left)];
-            let gap = 8.0;
-            let cw = (w - 2.0 * PAD - 3.0 * gap) / 4.0;
-            let row1 = PAD + 26.0;
-            let row2 = row1 + CHIP_H + gap;
-            for (i, (label, secs)) in [("1 min", 60), ("5 min", 300), ("15 min", 900), ("25 min", 1500)]
-                .into_iter()
-                .enumerate()
-            {
-                els.push(chip(&c, PAD + i as f32 * (cw + gap), row1, cw, label, Action::StartTimer(secs)));
-            }
-            els.push(chip(&c, PAD, row2, cw * 2.0 + gap, "Stopwatch", Action::StartStopwatch));
-            if *media {
-                els.push(chip(&c, PAD + 2.0 * (cw + gap), row2, cw * 2.0 + gap, "Now playing", Action::FocusMedia));
-            }
-            els
-        }
+        View::Done { compact: false, alarm: Some(time) } => vec![
+            text(PAD, PAD + 8.0, 13.0, 400, "Alarm", c.dim, Align::Left),
+            text(PAD - 1.0, h / 2.0 - 2.0, 34.0, 600, time, c.orange, Align::Left),
+            button(&c, R { x: PAD, y: h - PAD - CHIP_H, w: 86.0, h: CHIP_H }, "Dismiss", false, Action::Dismiss),
+            button(&c, R { x: PAD + 86.0 + 8.0, y: h - PAD - CHIP_H, w: 110.0, h: CHIP_H }, "Snooze 5 min", true, Action::Snooze),
+        ],
+
+        View::Picker(p) => picker_layout(p, &c, w),
 
         View::Media(m) if m.compact => media_compact(m, &c, w, h),
         View::Media(m) => media_card(m, &c, w, h),
@@ -366,7 +457,7 @@ pub fn hit(els: &[El], x: f32, y: f32) -> Option<Action> {
 mod tests {
     use super::*;
     use crate::anim::shape::{Mode, size_for};
-    use crate::island::state::TimerMini;
+    use crate::island::state::{AlarmEdit, AlarmRow, PickerView, Tab, TimerMini};
     use crate::theme::color::WHITE;
 
     fn palette() -> Palette {
@@ -412,18 +503,40 @@ mod tests {
         })
     }
 
+    fn picker_on(tab: Tab, media: bool, alarms: usize, editing: bool) -> View {
+        View::Picker(PickerView {
+            media,
+            tab,
+            custom_min: 10,
+            alarms: (0..alarms).map(|i| AlarmRow { time: format!("{}:30 AM", 7 + i), daily: i % 2 == 0, on: i != 1 }).collect(),
+            editing: editing.then(|| AlarmEdit { time: "7:30 AM".into(), daily: false }),
+        })
+    }
+
+    fn picker(media: bool) -> View {
+        picker_on(Tab::Timer, media, 0, false)
+    }
+
     fn expanded_views() -> Vec<View> {
-        vec![
-            View::Picker { media: false },
-            View::Picker { media: true },
+        let mut views = vec![
             timer(false, false, false),
             timer(false, false, true),
             timer(false, true, true),
-            View::Done { compact: false },
+            View::Done { compact: false, alarm: None },
+            View::Done { compact: false, alarm: Some("7:30 AM".into()) },
             music(false, false, true),
             music(false, true, true),
             music(false, true, false),
-        ]
+        ];
+        for media in [false, true] {
+            views.push(picker_on(Tab::Timer, media, 0, false));
+            views.push(picker_on(Tab::Stopwatch, media, 0, false));
+            for n in 0..=crate::alarms::MAX_ALARMS {
+                views.push(picker_on(Tab::Alarm, media, n, false));
+            }
+            views.push(picker_on(Tab::Alarm, media, 2, true));
+        }
+        views
     }
 
     #[test]
@@ -450,19 +563,69 @@ mod tests {
         }
     }
 
+    const TABS: [Action; 3] = [Action::ShowTab(Tab::Alarm), Action::ShowTab(Tab::Timer), Action::ShowTab(Tab::Stopwatch)];
+
     #[test]
-    fn picker_offers_presets_stopwatch_and_music() {
-        let base = vec![
+    fn three_tabs_then_the_timer_tools() {
+        let mut want = TABS.to_vec();
+        want.extend([
             Action::StartTimer(60),
             Action::StartTimer(300),
             Action::StartTimer(900),
             Action::StartTimer(1500),
-            Action::StartStopwatch,
-        ];
-        assert_eq!(actions(&View::Picker { media: false }), base);
-        let mut with_music = base;
-        with_music.push(Action::FocusMedia);
-        assert_eq!(actions(&View::Picker { media: true }), with_music);
+            Action::CustomLess,
+            Action::CustomMore,
+            Action::StartCustom,
+        ]);
+        assert_eq!(actions(&picker(false)), want);
+        // With music, a ♪ button follows the tabs.
+        assert_eq!(actions(&picker(true))[3], Action::FocusMedia);
+    }
+
+    #[test]
+    fn tab_buttons_are_equal_squares_in_one_row() {
+        let (w, h) = expanded();
+        let bs = buttons(&layout(&picker(false), w, h, &palette()));
+        let tabs: Vec<R> = bs.iter().filter(|b| TABS.contains(&b.1)).map(|b| b.0).collect();
+        assert_eq!(tabs.len(), 3);
+        assert!(tabs.windows(2).all(|p| p[0].y == p[1].y && (p[0].w - p[1].w).abs() < 1e-3 && p[0].x < p[1].x));
+    }
+
+    #[test]
+    fn stopwatch_tab_starts_a_stopwatch() {
+        assert!(actions(&picker_on(Tab::Stopwatch, false, 0, false)).contains(&Action::StartStopwatch));
+    }
+
+    #[test]
+    fn alarm_tab_lists_alarms_and_offers_new_until_full() {
+        let a = actions(&picker_on(Tab::Alarm, false, 2, false));
+        for want in [Action::AlarmToggle(1), Action::AlarmRepeatAt(1), Action::AlarmDelete(1), Action::AlarmNew] {
+            assert!(a.contains(&want), "missing {want:?}");
+        }
+        let full = actions(&picker_on(Tab::Alarm, false, crate::alarms::MAX_ALARMS, false));
+        assert!(!full.contains(&Action::AlarmNew));
+    }
+
+    #[test]
+    fn alarm_editor_has_steppers_and_save() {
+        let a = actions(&picker_on(Tab::Alarm, false, 0, true));
+        for want in [
+            Action::AlarmHour(-1),
+            Action::AlarmHour(1),
+            Action::AlarmMinute(-5),
+            Action::AlarmMinute(5),
+            Action::AlarmRepeat,
+            Action::AlarmCancel,
+            Action::AlarmSave,
+        ] {
+            assert!(a.contains(&want), "missing {want:?}");
+        }
+    }
+
+    #[test]
+    fn ringing_alarm_offers_dismiss_and_snooze() {
+        let a = actions(&View::Done { compact: false, alarm: Some("7:30 AM".into()) });
+        assert_eq!(a, vec![Action::Dismiss, Action::Snooze]);
     }
 
     #[test]
@@ -505,7 +668,7 @@ mod tests {
     #[test]
     fn compact_views_have_no_buttons() {
         let clock = View::Clock { date: "Mon 7 Dec".into(), time: "11:24".into() };
-        for view in [timer(true, false, false), View::Done { compact: true }, View::Empty, clock, music(true, false, false), music(true, true, false)] {
+        for view in [timer(true, false, false), View::Done { compact: true, alarm: None }, View::Empty, clock, music(true, false, false), music(true, true, false)] {
             assert!(buttons(&layout(&view, 320.0, 36.0, &palette())).is_empty());
         }
     }

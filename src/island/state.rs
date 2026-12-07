@@ -7,6 +7,7 @@
 //! playing (with a running timer shown alongside) > timer > music paused
 //! within the last 30 s > nothing.
 
+use crate::alarms::{self, Alarm, MAX_ALARMS};
 use crate::anim::shape::Mode;
 use crate::sources::media::{Art, MediaCommand, MediaInfo};
 use crate::sources::notifications::Notice;
@@ -26,6 +27,60 @@ pub const NOTICE_TIME: Duration = Duration::from_secs(5);
 pub const NOTICE_QUEUE: usize = 3;
 /// While hovered, a notification always has at least this long left.
 pub const NOTICE_HOLD: Duration = Duration::from_millis(1500);
+/// Snooze length for a ringing alarm.
+pub const SNOOZE: Duration = Duration::from_secs(5 * 60);
+/// Custom timer length: starting value and bounds, in minutes.
+pub const CUSTOM_DEFAULT: u32 = 10;
+pub const CUSTOM_MAX: u32 = 180;
+
+/// The three tools on the expanded island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Alarm,
+    Timer,
+    Stopwatch,
+}
+
+/// One alarm as shown in the Alarm tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlarmRow {
+    pub time: String,
+    pub daily: bool,
+    pub on: bool,
+}
+
+/// The alarm being set up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlarmEdit {
+    pub time: String,
+    pub daily: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickerView {
+    /// Music is available (offer a way back to it).
+    pub media: bool,
+    pub tab: Tab,
+    /// The custom timer length, in minutes.
+    pub custom_min: u32,
+    pub alarms: Vec<AlarmRow>,
+    pub editing: Option<AlarmEdit>,
+}
+
+/// What needs attention right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alert {
+    TimesUp,
+    Alarm(Alarm),
+}
+
+/// A side effect of an action, for the window to carry out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Media(MediaCommand),
+    /// The alarm list changed: save it.
+    SaveAlarms,
+}
 
 /// A brief heads-up display.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,6 +113,25 @@ pub enum Action {
     /// Open what the notification is about (the window does the opening),
     /// then move on like Dismiss.
     OpenNotice,
+    /// Switch between Alarm, Timer and Stopwatch.
+    ShowTab(Tab),
+    /// Shorter / longer custom timer, and start it.
+    CustomLess,
+    CustomMore,
+    StartCustom,
+    /// Alarm editor: open, adjust, toggle once/daily, save, cancel.
+    AlarmNew,
+    AlarmHour(i32),
+    AlarmMinute(i32),
+    AlarmRepeat,
+    AlarmSave,
+    AlarmCancel,
+    /// An existing alarm (by index): on/off, once/daily, delete.
+    AlarmToggle(usize),
+    AlarmRepeatAt(usize),
+    AlarmDelete(usize),
+    /// A ringing alarm: ring again in 5 minutes.
+    Snooze,
 }
 
 /// The timer squeezed in beside music.
@@ -92,11 +166,11 @@ pub enum View {
     Empty,
     /// Resting: the date on one side, the time on the other.
     Clock { date: String, time: String },
-    /// Expanded with no timer: quick-start buttons (and a way back to music).
-    Picker { media: bool },
+    /// Expanded with no timer: the Alarm / Timer / Stopwatch tools.
+    Picker(PickerView),
     Timer { label: String, ring: f32, running: bool, stopwatch: bool, compact: bool, media: bool },
-    /// A countdown just finished.
-    Done { compact: bool },
+    /// A countdown finished ("Time's up"), or an alarm is ringing (its time).
+    Done { compact: bool, alarm: Option<String> },
     Media(MediaView),
     Hud(Hud),
     Notice(Notice),
@@ -107,12 +181,19 @@ impl View {
     pub fn same_kind(&self, other: &View) -> bool {
         match (self, other) {
             (View::Empty, View::Empty) | (View::Clock { .. }, View::Clock { .. }) => true,
-            (View::Picker { media: a }, View::Picker { media: b }) => a == b,
+            (View::Picker(a), View::Picker(b)) => {
+                a.media == b.media
+                    && a.tab == b.tab
+                    && a.editing.is_some() == b.editing.is_some()
+                    && a.alarms.len() == b.alarms.len()
+            }
             (
                 View::Timer { compact: a, stopwatch: s, media: m, .. },
                 View::Timer { compact: b, stopwatch: t, media: n, .. },
             ) => a == b && s == t && m == n,
-            (View::Done { compact: a }, View::Done { compact: b }) => a == b,
+            (View::Done { compact: a, alarm: x }, View::Done { compact: b, alarm: y }) => {
+                a == b && x.is_some() == y.is_some()
+            }
             (View::Media(a), View::Media(b)) => {
                 a.compact == b.compact
                     && a.timer.is_some() == b.timer.is_some()
@@ -133,6 +214,24 @@ impl View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     TimerFinished,
+    AlarmRinging,
+}
+
+/// How a time of day is shown (the window supplies the user's format).
+pub type TimeFormat = fn(u8, u8) -> String;
+
+fn format_24h(hour: u8, minute: u8) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
+/// Custom timer steps: by 1 minute up to 10, by 5 up to an hour, then by 15.
+fn custom_step(minutes: u32, up: bool) -> u32 {
+    let step = |m: u32| if m < 10 { 1 } else if m < 60 { 5 } else { 15 };
+    if up {
+        (minutes + step(minutes)).min(CUSTOM_MAX)
+    } else {
+        minutes.saturating_sub(step(minutes.saturating_sub(1))).max(1)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +243,16 @@ enum Focus {
 #[derive(Debug)]
 pub struct Island {
     timer: Option<Timer>,
-    alert_since: Option<Instant>,
+    /// "Time's up" or a ringing alarm, and since when.
+    alert: Option<(Alert, Instant)>,
+    /// A snoozed alarm and when it rings again.
+    snoozed: Option<(Alarm, Instant)>,
+    alarms: Vec<Alarm>,
+    /// The alarm being set up in the Alarm tab.
+    editing: Option<Alarm>,
+    tab: Tab,
+    custom_min: u32,
+    time_format: TimeFormat,
     expanded: bool,
     media: Option<MediaInfo>,
     /// When the music went from playing to paused.
@@ -164,7 +272,13 @@ impl Island {
     pub fn new(now: Instant) -> Island {
         Island {
             timer: None,
-            alert_since: None,
+            alert: None,
+            snoozed: None,
+            alarms: Vec::new(),
+            editing: None,
+            tab: Tab::Timer,
+            custom_min: CUSTOM_DEFAULT,
+            time_format: format_24h,
             expanded: false,
             media: None,
             paused_since: None,
@@ -180,6 +294,67 @@ impl Island {
     /// The resting island's date and time text, or None to show nothing.
     pub fn set_clock(&mut self, clock: Option<(String, String)>) {
         self.clock = clock;
+    }
+
+    /// How alarm times are written (the user's 12/24-hour format).
+    pub fn set_time_format(&mut self, format: TimeFormat) {
+        self.time_format = format;
+    }
+
+    /// Alarms from the config file (keeps any alarm being edited).
+    pub fn set_alarms(&mut self, list: Vec<Alarm>) {
+        self.alarms = list;
+    }
+
+    pub fn alarms(&self) -> &[Alarm] {
+        &self.alarms
+    }
+
+    /// Whether any alarm is on (so the minute check must run).
+    pub fn alarms_armed(&self) -> bool {
+        self.alarms.iter().any(|a| a.on) || self.snoozed.is_some()
+    }
+
+    /// The minute changed: ring any alarm due now. A "once" alarm switches
+    /// itself off, which needs saving.
+    pub fn check_alarms(&mut self, hour: u8, minute: u8, now: Instant) -> Option<Effect> {
+        let due = alarms::due(&self.alarms, hour, minute);
+        let &first = due.first()?;
+        let alarm = self.alarms[first];
+        self.ring(alarm, now);
+        let mut changed = false;
+        for i in due {
+            if !self.alarms[i].daily {
+                self.alarms[i].on = false;
+                changed = true;
+            }
+        }
+        changed.then_some(Effect::SaveAlarms)
+    }
+
+    fn ring(&mut self, alarm: Alarm, now: Instant) {
+        self.alert = Some((Alert::Alarm(alarm), now));
+        self.expanded = true;
+    }
+
+    /// An alarm is ringing right now (so the window keeps beeping).
+    pub fn ringing(&self) -> bool {
+        matches!(self.alert, Some((Alert::Alarm(_), _)))
+    }
+
+    fn picker_view(&self) -> View {
+        let fmt = self.time_format;
+        View::Picker(PickerView {
+            media: self.media.is_some(),
+            tab: self.tab,
+            custom_min: self.custom_min,
+            alarms: self
+                .alarms
+                .iter()
+                .map(|a| AlarmRow { time: fmt(a.hour, a.minute), daily: a.daily, on: a.on })
+                .collect(),
+            editing: self.editing.map(|a| AlarmEdit { time: fmt(a.hour, a.minute), daily: a.daily }),
+        })
     }
 
     /// What to show when nothing is live.
@@ -272,9 +447,9 @@ impl Island {
     pub fn mode(&self, now: Instant) -> Mode {
         if self.expanded {
             Mode::Expanded
-        } else if self.alert_since.is_none() && self.notice_at(now).is_some() {
+        } else if self.alert.is_none() && self.notice_at(now).is_some() {
             Mode::Notice
-        } else if self.alert_since.is_some()
+        } else if self.alert.is_some()
             || self.hud_at(now).is_some()
             || self.timer.is_some()
             || self.music_live(now)
@@ -327,8 +502,12 @@ impl Island {
     }
 
     pub fn view(&self, now: Instant) -> View {
-        if self.alert_since.is_some() {
-            return View::Done { compact: !self.expanded };
+        if let Some((alert, _)) = self.alert {
+            let alarm = match alert {
+                Alert::TimesUp => None,
+                Alert::Alarm(a) => Some((self.time_format)(a.hour, a.minute)),
+            };
+            return View::Done { compact: !self.expanded, alarm };
         }
         if let (false, Some(n)) = (self.expanded, self.notice_at(now)) {
             return View::Notice(n.clone());
@@ -340,7 +519,7 @@ impl Island {
             return match (&self.media, &self.timer, self.focus) {
                 (Some(m), _, Focus::Media) => self.media_view(m, false, now),
                 (_, Some(t), _) => self.timer_view(t, false, now),
-                _ => View::Picker { media: self.media.is_some() },
+                _ => self.picker_view(),
             };
         }
         match (&self.media, &self.timer) {
@@ -351,8 +530,8 @@ impl Island {
         }
     }
 
-    /// Apply a user action. Returns a command for the media player, if any.
-    pub fn handle(&mut self, action: Action, now: Instant) -> Option<MediaCommand> {
+    /// Apply a user action. Returns a side effect for the window, if any.
+    pub fn handle(&mut self, action: Action, now: Instant) -> Option<Effect> {
         match action {
             Action::Expand => {
                 // A HUD gives way to the island underneath.
@@ -383,7 +562,13 @@ impl Island {
                 self.expanded = false;
             }
             Action::Dismiss => {
-                self.alert_since = None;
+                self.alert = None;
+                self.expanded = false;
+            }
+            Action::Snooze => {
+                if let Some((Alert::Alarm(a), _)) = self.alert.take() {
+                    self.snoozed = Some((a, now + SNOOZE));
+                }
                 self.expanded = false;
             }
             Action::MediaToggle => {
@@ -391,20 +576,78 @@ impl Island {
                 // Flip immediately for instant feedback; the next poll confirms.
                 m.playing = !m.playing;
                 self.paused_since = (!m.playing).then_some(now);
-                return Some(MediaCommand::TogglePlayPause);
+                return Some(Effect::Media(MediaCommand::TogglePlayPause));
             }
-            Action::MediaNext => return self.media.as_ref().map(|_| MediaCommand::Next),
-            Action::MediaPrevious => return self.media.as_ref().map(|_| MediaCommand::Previous),
+            Action::MediaNext => return self.media.as_ref().map(|_| Effect::Media(MediaCommand::Next)),
+            Action::MediaPrevious => return self.media.as_ref().map(|_| Effect::Media(MediaCommand::Previous)),
             Action::FocusMedia => self.focus = Focus::Media,
             Action::FocusTimer => self.focus = Focus::Timer,
             Action::DismissNotice | Action::OpenNotice => self.next_notice(now),
+            Action::ShowTab(tab) => {
+                self.tab = tab;
+                self.editing = None;
+            }
+            Action::CustomLess => self.custom_min = custom_step(self.custom_min, false),
+            Action::CustomMore => self.custom_min = custom_step(self.custom_min, true),
+            Action::StartCustom => {
+                let secs = self.custom_min as u64 * 60;
+                self.start(Timer::countdown(Duration::from_secs(secs), now));
+            }
+            Action::AlarmNew => {
+                if self.alarms.len() < MAX_ALARMS {
+                    // Start from the last alarm's time, or 7:00.
+                    let from = self.alarms.last().copied().unwrap_or(Alarm { hour: 7, minute: 0, daily: false, on: true });
+                    self.editing = Some(Alarm { on: true, ..from });
+                }
+            }
+            Action::AlarmHour(d) => {
+                if let Some(a) = &mut self.editing {
+                    a.add_hours(d);
+                }
+            }
+            Action::AlarmMinute(d) => {
+                if let Some(a) = &mut self.editing {
+                    a.add_minutes(d);
+                }
+            }
+            Action::AlarmRepeat => {
+                if let Some(a) = &mut self.editing {
+                    a.daily = !a.daily;
+                }
+            }
+            Action::AlarmCancel => self.editing = None,
+            Action::AlarmSave => {
+                let new = self.editing.take()?;
+                if self.alarms.len() < MAX_ALARMS {
+                    self.alarms.push(new);
+                    return Some(Effect::SaveAlarms);
+                }
+            }
+            Action::AlarmToggle(i) => {
+                let a = self.alarms.get_mut(i)?;
+                a.on = !a.on;
+                return Some(Effect::SaveAlarms);
+            }
+            Action::AlarmRepeatAt(i) => {
+                let a = self.alarms.get_mut(i)?;
+                a.daily = !a.daily;
+                return Some(Effect::SaveAlarms);
+            }
+            Action::AlarmDelete(i) => {
+                if i < self.alarms.len() {
+                    self.alarms.remove(i);
+                    return Some(Effect::SaveAlarms);
+                }
+            }
         }
         None
     }
 
     fn start(&mut self, timer: Timer) {
         self.timer = Some(timer);
-        self.alert_since = None;
+        if matches!(self.alert, Some((Alert::TimesUp, _))) {
+            self.alert = None;
+        }
         self.expanded = false;
     }
 
@@ -420,15 +663,16 @@ impl Island {
         self.media = info;
     }
 
-    /// "Time's up" waits for you; everything else collapses on its own.
+    /// "Time's up" and alarms wait for you; everything else collapses on its own.
     pub fn can_auto_collapse(&self) -> bool {
-        self.alert_since.is_none()
+        self.alert.is_none()
     }
 
     /// Whether anything changes over time (so the clock must keep ticking).
     pub fn needs_tick(&self, now: Instant) -> bool {
         self.timer.is_some()
-            || self.alert_since.is_some()
+            || self.alert.is_some()
+            || self.snoozed.is_some()
             || self.music_live(now)
             || self.hud_at(now).is_some()
             || self.notice.is_some()
@@ -438,7 +682,7 @@ impl Island {
     /// Whether something is animating continuously (waveform, progress bar),
     /// so frames are needed at a smooth rate rather than a few per second.
     pub fn animating(&self) -> bool {
-        self.music_playing() && self.alert_since.is_none()
+        self.music_playing() && self.alert.is_none()
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<Event> {
@@ -450,14 +694,22 @@ impl Island {
         if expired && (self.notice.is_some() || !self.notices.is_empty()) {
             self.next_notice(now);
         }
+        if self.snoozed.is_some_and(|(_, at)| now >= at) {
+            let (alarm, _) = self.snoozed.take().expect("checked");
+            self.ring(alarm, now);
+            return Some(Event::AlarmRinging);
+        }
         if self.timer.as_ref().is_some_and(|t| t.finished(now)) {
             self.timer = None;
-            self.alert_since = Some(now);
-            self.expanded = true;
+            // A ringing alarm keeps the stage; otherwise "Time's up".
+            if !self.ringing() {
+                self.alert = Some((Alert::TimesUp, now));
+                self.expanded = true;
+            }
             return Some(Event::TimerFinished);
         }
-        if self.alert_since.is_some_and(|since| now.saturating_duration_since(since) >= ALERT_TIMEOUT) {
-            self.alert_since = None;
+        if self.alert.is_some_and(|(_, since)| now.saturating_duration_since(since) >= ALERT_TIMEOUT) {
+            self.alert = None;
             self.expanded = false;
         }
         None
@@ -487,6 +739,109 @@ mod tests {
         }
     }
 
+    /// The picker as a fresh island shows it (Timer tab, nothing set up).
+    fn picker(media: bool) -> View {
+        View::Picker(PickerView { media, tab: Tab::Timer, custom_min: CUSTOM_DEFAULT, alarms: vec![], editing: None })
+    }
+
+    fn alarm(hour: u8, minute: u8, daily: bool) -> Alarm {
+        Alarm { hour, minute, daily, on: true }
+    }
+
+    #[test]
+    fn tabs_switch_and_custom_timer_steps() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.handle(Action::Expand, t0);
+        i.handle(Action::ShowTab(Tab::Alarm), t0);
+        assert!(matches!(i.view(t0), View::Picker(PickerView { tab: Tab::Alarm, .. })));
+        i.handle(Action::ShowTab(Tab::Timer), t0);
+        // 10 -> 15 -> 20, then back down to 15, and 1-minute steps under 10.
+        i.handle(Action::CustomMore, t0);
+        i.handle(Action::CustomMore, t0);
+        i.handle(Action::CustomLess, t0);
+        assert!(matches!(i.view(t0), View::Picker(PickerView { custom_min: 15, .. })));
+        assert_eq!(custom_step(10, false), 9);
+        assert_eq!(custom_step(1, false), 1);
+        assert_eq!(custom_step(CUSTOM_MAX, true), CUSTOM_MAX);
+        i.handle(Action::StartCustom, t0);
+        assert!(matches!(i.view(t0 + secs(1)), View::Timer { ref label, .. } if label == "14:59"));
+    }
+
+    #[test]
+    fn creating_and_editing_alarms_saves_them() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.handle(Action::Expand, t0);
+        i.handle(Action::ShowTab(Tab::Alarm), t0);
+        i.handle(Action::AlarmNew, t0);
+        i.handle(Action::AlarmHour(1), t0); // 7:00 -> 8:00
+        i.handle(Action::AlarmMinute(5), t0); // -> 8:05
+        i.handle(Action::AlarmRepeat, t0); // daily
+        assert_eq!(i.handle(Action::AlarmSave, t0), Some(Effect::SaveAlarms));
+        assert_eq!(i.alarms(), &[alarm(8, 5, true)]);
+        assert_eq!(i.handle(Action::AlarmToggle(0), t0), Some(Effect::SaveAlarms));
+        assert!(!i.alarms()[0].on);
+        assert_eq!(i.handle(Action::AlarmDelete(0), t0), Some(Effect::SaveAlarms));
+        assert!(i.alarms().is_empty());
+        // Cancel keeps nothing.
+        i.handle(Action::AlarmNew, t0);
+        i.handle(Action::AlarmCancel, t0);
+        assert!(i.alarms().is_empty());
+    }
+
+    #[test]
+    fn at_most_max_alarms() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_alarms(vec![alarm(1, 0, false); MAX_ALARMS]);
+        i.handle(Action::AlarmNew, t0);
+        assert_eq!(i.handle(Action::AlarmSave, t0), None);
+        assert_eq!(i.alarms().len(), MAX_ALARMS);
+    }
+
+    #[test]
+    fn alarm_rings_at_its_minute_and_once_alarms_switch_off() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_alarms(vec![alarm(7, 30, false), alarm(7, 30, true)]);
+        assert_eq!(i.check_alarms(7, 29, t0), None);
+        assert!(!i.ringing());
+        assert_eq!(i.check_alarms(7, 30, t0), Some(Effect::SaveAlarms));
+        assert!(i.ringing());
+        assert_eq!(i.view(t0), View::Done { compact: false, alarm: Some("07:30".into()) });
+        assert_eq!(i.mode(t0), Mode::Expanded);
+        assert!(!i.can_auto_collapse());
+        // The once alarm switched off; the daily one stays on.
+        assert_eq!(i.alarms().iter().map(|a| a.on).collect::<Vec<_>>(), vec![false, true]);
+        i.handle(Action::Dismiss, t0);
+        assert!(!i.ringing());
+    }
+
+    #[test]
+    fn snooze_rings_again_after_five_minutes() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_alarms(vec![alarm(6, 0, true)]);
+        i.check_alarms(6, 0, t0);
+        i.handle(Action::Snooze, t0);
+        assert!(!i.ringing() && i.needs_tick(t0) && i.alarms_armed());
+        assert_eq!(i.tick(t0 + SNOOZE - secs(1)), None);
+        assert_eq!(i.tick(t0 + SNOOZE), Some(Event::AlarmRinging));
+        assert!(i.ringing());
+    }
+
+    #[test]
+    fn ringing_alarm_times_out_like_times_up() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_alarms(vec![alarm(6, 0, true)]);
+        i.check_alarms(6, 0, t0);
+        i.tick(t0 + ALERT_TIMEOUT);
+        assert!(!i.ringing());
+        assert_eq!(i.mode(t0 + ALERT_TIMEOUT), Mode::Idle);
+    }
+
     fn is_media(v: &View, compact: bool) -> bool {
         matches!(v, View::Media(m) if m.compact == compact)
     }
@@ -497,7 +852,7 @@ mod tests {
         let mut i = Island::new(t0);
         assert_eq!((i.mode(t0), i.view(t0)), (Mode::Idle, View::Empty));
         i.handle(Action::Expand, t0);
-        assert_eq!((i.mode(t0), i.view(t0)), (Mode::Expanded, View::Picker { media: false }));
+        assert_eq!((i.mode(t0), i.view(t0)), (Mode::Expanded, picker(false)));
         i.handle(Action::Collapse, t0);
         assert_eq!(i.mode(t0), Mode::Idle);
     }
@@ -526,7 +881,7 @@ mod tests {
         i.handle(Action::StartTimer(10), t0);
         assert_eq!(i.tick(t0 + secs(5)), None);
         assert_eq!(i.tick(t0 + secs(10)), Some(Event::TimerFinished));
-        assert_eq!(i.view(t0 + secs(10)), View::Done { compact: false });
+        assert_eq!(i.view(t0 + secs(10)), View::Done { compact: false, alarm: None });
         assert!(!i.can_auto_collapse());
         i.handle(Action::Dismiss, t0 + secs(12));
         assert_eq!((i.mode(t0 + secs(12)), i.view(t0 + secs(12))), (Mode::Idle, View::Empty));
@@ -625,7 +980,7 @@ mod tests {
         i.set_media(Some(song(true)), t0);
         i.handle(Action::Expand, t0);
         i.handle(Action::FocusTimer, t0);
-        assert_eq!(i.view(t0), View::Picker { media: true });
+        assert_eq!(i.view(t0), picker(true));
         i.handle(Action::StartTimer(60), t0);
         // Starting collapses; music still wins the compact view.
         assert!(is_media(&i.view(t0), true));
@@ -642,9 +997,9 @@ mod tests {
         let mut i = Island::new(t0);
         assert_eq!(i.handle(Action::MediaToggle, t0), None); // no session
         i.set_media(Some(song(true)), t0);
-        assert_eq!(i.handle(Action::MediaNext, t0), Some(MediaCommand::Next));
-        assert_eq!(i.handle(Action::MediaPrevious, t0), Some(MediaCommand::Previous));
-        assert_eq!(i.handle(Action::MediaToggle, t0), Some(MediaCommand::TogglePlayPause));
+        assert_eq!(i.handle(Action::MediaNext, t0), Some(Effect::Media(MediaCommand::Next)));
+        assert_eq!(i.handle(Action::MediaPrevious, t0), Some(Effect::Media(MediaCommand::Previous)));
+        assert_eq!(i.handle(Action::MediaToggle, t0), Some(Effect::Media(MediaCommand::TogglePlayPause)));
         // Optimistically paused right away.
         assert!(matches!(i.view(t0), View::Media(ref m) if !m.playing));
     }
@@ -689,12 +1044,12 @@ mod tests {
         let mut i = Island::new(t0);
         i.handle(Action::Expand, t0);
         i.show_hud(VOL, t0);
-        assert_eq!(i.view(t0), View::Picker { media: false });
+        assert_eq!(i.view(t0), picker(false));
         // And clicking a HUD opens the island underneath.
         let mut j = Island::new(t0);
         j.show_hud(VOL, t0);
         j.handle(Action::Expand, t0);
-        assert_eq!(j.view(t0), View::Picker { media: false });
+        assert_eq!(j.view(t0), picker(false));
     }
 
     #[test]
@@ -837,7 +1192,7 @@ mod tests {
         let mut i = Island::new(t0);
         i.handle(Action::Expand, t0);
         i.push_notice(notice("later"), t0);
-        assert_eq!(i.view(t0), View::Picker { media: false });
+        assert_eq!(i.view(t0), picker(false));
         i.handle(Action::Collapse, t0 + secs(1));
         i.tick(t0 + secs(1));
         assert_eq!(i.view(t0 + secs(1)), View::Notice(notice("later")));
@@ -855,7 +1210,7 @@ mod tests {
         j.tick(t0 + secs(1));
         j.handle(Action::Collapse, t0 + secs(1));
         j.push_notice(notice("n"), t0 + secs(1));
-        assert_eq!(j.view(t0 + secs(1)), View::Done { compact: true });
+        assert_eq!(j.view(t0 + secs(1)), View::Done { compact: true, alarm: None });
     }
 
     #[test]
@@ -882,6 +1237,6 @@ mod tests {
         let c = View::Timer { label: "0:59".into(), ring: 0.9, running: true, stopwatch: false, compact: false, media: false };
         assert!(a.same_kind(&b));
         assert!(!a.same_kind(&c));
-        assert!(!View::Empty.same_kind(&View::Picker { media: false }));
+        assert!(!View::Empty.same_kind(&picker(false)));
     }
 }

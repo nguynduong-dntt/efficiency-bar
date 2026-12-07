@@ -52,6 +52,10 @@ taskbar_slot = "auto"
 # Show the date and time on the resting island.
 show_clock = true
 
+# Alarms (up to 3), set from the island's Alarm tab or here:
+# "HH:MM once|daily on|off", e.g. alarms = ["07:30 daily on"]
+alarms = []
+
 # Which monitor: primary | active (the monitor of the window you're using)
 monitor = "primary"
 
@@ -94,6 +98,7 @@ pub struct Config {
     pub monitor: MonitorChoice,
     pub hide_in_fullscreen: bool,
     pub show_clock: bool,
+    pub alarms: Vec<String>,
 }
 
 impl Default for Config {
@@ -112,6 +117,7 @@ impl Default for Config {
             monitor: MonitorChoice::Primary,
             hide_in_fullscreen: true,
             show_clock: true,
+            alarms: Vec::new(),
         }
     }
 }

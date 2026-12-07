@@ -109,6 +109,7 @@ pub fn draw_content(
             El::Text { x, cy, size, weight, text: s, color, align, max_w } => {
                 let x_align = match align {
                     Align::Left => 0.0,
+                    Align::Center => 0.5,
                     Align::Right => 1.0,
                 };
                 let (px, py) = (r.x + x * scale, r.y + cy * scale);
