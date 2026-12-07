@@ -14,7 +14,7 @@ use super::media::{Art, decode_stream};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tiny_skia::{IntSize, Pixmap};
 use windows::Foundation::{Size, TypedEventHandler};
 use windows::UI::Notifications::UserNotificationChangedEventArgs;
@@ -40,9 +40,13 @@ const ICON_PX: i32 = 96;
 pub struct Notice {
     /// Source app, e.g. "Google Chrome", "Discord".
     pub app: String,
+    /// The app's AppUserModelID, used to open it when the banner is clicked.
+    pub aumid: String,
     pub title: String,
     pub body: String,
     pub icon: Option<Art>,
+    /// When it arrived (wall clock, to match files it may refer to).
+    pub received: SystemTime,
 }
 
 /// Whether this process runs with a package identity (the sparse package).
@@ -168,7 +172,7 @@ fn read(n: &UserNotification) -> Option<Notice> {
         texts.len(),
         if icon.is_some() { "found" } else { "missing" }
     ));
-    Some(Notice { app, title, body, icon })
+    Some(Notice { app, aumid, title, body, icon, received: SystemTime::now() })
 }
 
 /// An app's icon as the Start menu shows it, via `shell:AppsFolder\<AUMID>`.

@@ -8,6 +8,7 @@ mod config;
 mod diag;
 mod fullscreen;
 mod island;
+mod open;
 mod placement;
 mod render;
 mod sources;

@@ -204,25 +204,27 @@ pub fn layout(view: &View, w: f32, h: f32, p: &Palette) -> Vec<El> {
     }
 }
 
-/// App icon, app name, title and one line of body. Clicking anywhere on it
-/// dismisses it (and brings the next queued one).
+/// App icon, app name, title and one line of body, with a Dismiss button.
+/// Clicking anywhere else opens the app that sent it.
 fn notice_layout(n: &Notice, c: &Colors, w: f32, h: f32) -> Vec<El> {
     let icon = 40.0;
     let left = 14.0;
     let tx = left + icon + 12.0;
-    let text_w = w - tx - 14.0;
+    let dismiss_w = 76.0;
+    let text_w = w - tx - 14.0 - dismiss_w - 10.0;
     let cy = h / 2.0;
     let mut els = vec![
-        // An invisible full-size button: the whole banner is the click target.
+        // An invisible full-size button: the rest of the banner opens the app.
         El::Button {
             rect: R { x: 0.0, y: 0.0, w, h },
             fill: Rgba::rgb(0, 0, 0).with_alpha(0),
             label: None,
             glyph: None,
             fg: c.fg,
-            action: Action::DismissNotice,
+            action: Action::OpenNotice,
         },
         El::Image { rect: R { x: left, y: cy - icon / 2.0, w: icon, h: icon }, art: n.icon.clone(), radius: 8.0, placeholder: c.chip },
+        chip(c, w - 14.0 - dismiss_w, cy - CHIP_H / 2.0, dismiss_w, "Dismiss", Action::DismissNotice),
     ];
     if n.body.is_empty() {
         els.push(clipped(tx, cy - 10.0, 12.0, 400, &n.app, c.dim, text_w));
@@ -549,16 +551,40 @@ mod tests {
         assert_eq!(texts(&layout(&hud(false, true), 320.0, 36.0, &palette())), vec!["Low battery", "15%"]);
     }
 
+    fn sample_notice() -> Notice {
+        Notice {
+            app: "Snipping Tool".into(),
+            aumid: "Microsoft.ScreenSketch_8wekyb3d8bbwe!App".into(),
+            title: "Screenshot copied to clipboard".into(),
+            body: "Select here to mark up and share.".into(),
+            icon: None,
+            received: std::time::SystemTime::now(),
+        }
+    }
+
     #[test]
-    fn notice_is_one_dismiss_target_with_clipped_text() {
+    fn notice_opens_on_click_and_has_a_dismiss_button() {
         let (w, h) = size_for(Mode::Notice, 200.0, 36.0, false);
-        let n = Notice { app: "Google Chrome".into(), title: "New message".into(), body: "Hey!".into(), icon: None };
-        let els = layout(&View::Notice(n), w, h, &palette());
-        assert_eq!(hit(&els, w / 2.0, h / 2.0), Some(Action::DismissNotice));
-        assert_eq!(texts(&els), vec!["Google Chrome", "New message", "Hey!"]);
+        let els = layout(&View::Notice(sample_notice()), w, h, &palette());
+        let dismiss = buttons(&els).into_iter().find(|b| b.1 == Action::DismissNotice).unwrap().0;
+        // Dismiss wins where it is; anywhere else opens the app.
+        assert_eq!(hit(&els, dismiss.x + dismiss.w / 2.0, dismiss.y + dismiss.h / 2.0), Some(Action::DismissNotice));
+        assert_eq!(hit(&els, 30.0, h / 2.0), Some(Action::OpenNotice));
+        assert_eq!(hit(&els, w / 2.0, 4.0), Some(Action::OpenNotice));
+        // Dismiss sits inside the banner, on the right, vertically centered.
+        assert!(dismiss.x + dismiss.w <= w && dismiss.x > w / 2.0);
+        assert!((dismiss.y + dismiss.h / 2.0 - h / 2.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn notice_text_never_runs_under_dismiss() {
+        let (w, h) = size_for(Mode::Notice, 200.0, 36.0, false);
+        let els = layout(&View::Notice(sample_notice()), w, h, &palette());
+        let dismiss_x = buttons(&els).into_iter().find(|b| b.1 == Action::DismissNotice).unwrap().0.x;
+        assert_eq!(texts(&els), vec!["Snipping Tool", "Screenshot copied to clipboard", "Select here to mark up and share."]);
         for el in &els {
             if let El::Text { x, cy, size, max_w: Some(m), .. } = el {
-                assert!(x + m <= w, "text overflows the banner");
+                assert!(x + m <= dismiss_x, "text runs under Dismiss");
                 assert!(cy - size * 0.6 >= 0.0 && cy + size * 0.6 <= h, "text outside the banner vertically");
             }
         }

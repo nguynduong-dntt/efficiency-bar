@@ -24,6 +24,8 @@ pub const HUD_TIME: Duration = Duration::from_millis(1600);
 pub const NOTICE_TIME: Duration = Duration::from_secs(5);
 /// Notifications waiting their turn; older extras are dropped.
 pub const NOTICE_QUEUE: usize = 3;
+/// While hovered, a notification always has at least this long left.
+pub const NOTICE_HOLD: Duration = Duration::from_millis(1500);
 
 /// A brief heads-up display.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,6 +55,9 @@ pub enum Action {
     FocusTimer,
     /// Close the notification showing (the next queued one follows).
     DismissNotice,
+    /// Open what the notification is about (the window does the opening),
+    /// then move on like Dismiss.
+    OpenNotice,
 }
 
 /// The timer squeezed in beside music.
@@ -179,6 +184,19 @@ impl Island {
         }
         if self.notice_at(now).is_none() {
             self.next_notice(now);
+        }
+    }
+
+    /// The notification on screen right now, if any.
+    pub fn current_notice(&self, now: Instant) -> Option<Notice> {
+        if self.expanded { None } else { self.notice_at(now).cloned() }
+    }
+
+    /// Keep the notification up while the pointer is on it (you may be
+    /// about to click it); it gets a moment more after you move away.
+    pub fn hold_notice(&mut self, now: Instant) {
+        if let Some((_, until)) = self.notice.as_mut().filter(|(_, until)| now < *until) {
+            *until = (*until).max(now + NOTICE_HOLD);
         }
     }
 
@@ -341,7 +359,7 @@ impl Island {
             Action::MediaPrevious => return self.media.as_ref().map(|_| MediaCommand::Previous),
             Action::FocusMedia => self.focus = Focus::Media,
             Action::FocusTimer => self.focus = Focus::Timer,
-            Action::DismissNotice => self.next_notice(now),
+            Action::DismissNotice | Action::OpenNotice => self.next_notice(now),
         }
         None
     }
@@ -649,7 +667,40 @@ mod tests {
     }
 
     fn notice(title: &str) -> Notice {
-        Notice { app: "Chrome".into(), title: title.into(), body: "body".into(), icon: None }
+        Notice {
+            app: "Chrome".into(),
+            aumid: "Chrome".into(),
+            title: title.into(),
+            body: "body".into(),
+            icon: None,
+            received: std::time::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn hovering_holds_the_notification() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.push_notice(notice("hold"), t0);
+        // Hovered just before it would expire: it stays.
+        let late = t0 + NOTICE_TIME - Duration::from_millis(100);
+        i.hold_notice(late);
+        i.tick(t0 + NOTICE_TIME);
+        assert_eq!(i.current_notice(t0 + NOTICE_TIME), Some(notice("hold")));
+        // Then expires once no longer held.
+        let gone = late + NOTICE_HOLD;
+        i.tick(gone);
+        assert_eq!(i.current_notice(gone), None);
+    }
+
+    #[test]
+    fn opening_moves_on_like_dismiss() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.push_notice(notice("a"), t0);
+        i.push_notice(notice("b"), t0);
+        assert_eq!(i.handle(Action::OpenNotice, t0), None);
+        assert_eq!(i.current_notice(t0), Some(notice("b")));
     }
 
     #[test]

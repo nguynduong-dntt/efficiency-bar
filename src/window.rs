@@ -12,7 +12,7 @@ use crate::anim::shape::{self, IslandShape, Mode};
 use crate::backdrop::{self, Backdrop};
 use crate::config::{self, Config, MonitorChoice};
 use crate::tray::{self, Command, MenuState, Tray};
-use crate::{autostart, diag, fullscreen, watch};
+use crate::{autostart, diag, fullscreen, open, watch};
 use crate::island::state::{Action, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
@@ -1008,15 +1008,24 @@ fn show_hud(hwnd: HWND, hud: Hud) {
 
 fn apply(hwnd: HWND, action: Action) {
     cancel_collapse(hwnd);
-    with_app(|a| {
-        if let Some(command) = a.island.handle(action, Instant::now()) {
+    let opening = action == Action::OpenNotice;
+    let notice = with_app(|a| {
+        let now = Instant::now();
+        let notice = if opening { a.island.current_notice(now) } else { None };
+        if let Some(command) = a.island.handle(action, now) {
             if let Some(media) = &a.media {
                 media.send(command);
             }
         }
         a.retarget();
         a.dirty = true;
-    });
+        notice
+    })
+    .flatten();
+    // Opening launches another app: do it outside the state borrow.
+    if let Some(n) = notice {
+        open::open(&n);
+    }
     sync_tick(hwnd);
     flush_pending_relayout();
 }
@@ -1110,7 +1119,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_TIMER if wparam.0 == TICK_TIMER => {
             let event = with_app(|a| {
-                let event = a.island.tick(Instant::now());
+                let now = Instant::now();
+                if a.hovered {
+                    // Don't let a notification vanish while you're reaching for it.
+                    a.island.hold_notice(now);
+                }
+                let event = a.island.tick(now);
                 a.retarget();
                 a.dirty = true;
                 event
@@ -1175,7 +1189,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             ];
             let (app, title, body) = samples[wparam.0 % samples.len()];
             with_app(|a| {
-                let n = Notice { app: app.into(), title: title.into(), body: body.into(), icon: None };
+                let n = Notice {
+                    app: app.into(),
+                    aumid: String::new(),
+                    title: title.into(),
+                    body: body.into(),
+                    icon: None,
+                    received: std::time::SystemTime::now(),
+                };
                 a.island.push_notice(n, Instant::now());
                 a.retarget();
                 a.dirty = true;
