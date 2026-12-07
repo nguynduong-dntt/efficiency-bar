@@ -2,7 +2,7 @@
 name = "island"
 version = "0.1.0"
 edition = "2024"
-description = "A Windows-native take on the Dynamic Island overlay"
+description = "An animated status pill for Windows: media, notifications, timers and more"
 
 [dependencies]
 cosmic-text = "0.12"

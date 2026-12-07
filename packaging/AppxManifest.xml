@@ -43,7 +43,7 @@
       <uap:VisualElements
         AppListEntry="none"
         DisplayName="Island"
-        Description="A Windows-native take on the Dynamic Island"
+        Description="An animated status pill for Windows"
         BackgroundColor="transparent"
         Square150x150Logo="assets\Square150x150Logo.png"
         Square44x44Logo="assets\Square44x44Logo.png" />

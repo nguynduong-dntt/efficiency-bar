@@ -1,0 +1,106 @@
+# Island
+
+A small, animated status pill for Windows 11, written in Rust. It floats at the
+top of your screen (or sits in the taskbar), stretches open to show what's
+happening, and shrinks back when it's done.
+
+Inspired by the iPhone's Dynamic Island. Island is an independent project and
+is not affiliated with or endorsed by Apple.
+
+## What it shows
+
+- **Now playing**: title, artist and cover art from any app that reports media
+  to Windows (Spotify, browsers, YouTube…), with play/pause, next and previous.
+- **Notifications** from your apps and browsers, with the app's icon. Click one
+  to open the app, or dismiss it.
+- **Volume and battery** changes, as a quick heads-up.
+- **Alarm, Timer and Stopwatch**, built in. Alarms are saved and can repeat.
+- **Date and time** while nothing else is going on.
+
+## Make it yours
+
+Open **Settings** from the tray icon (or run `island --settings`):
+
+- **Theme**: Opaque, Blur, Clear or Accent, in Light, Dark or Auto mode. Blur
+  opacity from 0 to 100%. Accent uses a color you pick (presets, a color
+  picker or a HEX code).
+- **Corners** and an optional border.
+- **Position**: top or bottom of the screen (left, center or right), or **docked in the
+  taskbar** (auto, left, center or right). It slides smoothly between spots.
+- **Monitor**: the primary one, or follow the active window.
+- **Behavior**: hide in full-screen apps (with exceptions you choose), show the
+  clock, start with Windows.
+
+Every setting lives in `%APPDATA%\island\config.toml`. You can edit that file
+by hand too (tray → *Open settings file*); Island applies changes as soon as you
+save.
+
+### Shortcuts
+
+| Keys | Does |
+| --- | --- |
+| Ctrl+Alt+P | Next position |
+| Ctrl+Alt+T | Next theme |
+| Ctrl+Alt+B | Dock in / undock from the taskbar |
+
+## Install
+
+Requires Windows 11 (Windows 10 2004 or later may work) on a 64-bit PC.
+
+1. Download `Island-<version>-x64.zip` from the
+   [Releases](../../releases) page and extract it.
+2. In the extracted folder, open PowerShell and run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+   This copies Island to `%LOCALAPPDATA%\Programs\Island`, adds it to the
+   Start menu and starts it. No admin rights needed.
+3. Windows may show a SmartScreen warning the first time, because this preview
+   isn't code-signed yet. Choose *More info → Run anyway*.
+
+### Notifications need Developer Mode (for now)
+
+Windows only lets an app read notifications when it has a *package identity*.
+This preview registers that identity unsigned, which Windows allows only with
+**Developer Mode** on: *Settings → System → For developers → Developer Mode*.
+
+Turn it on **before** running `install.ps1`. The first time Island starts,
+Windows asks whether it may access your notifications; choose **Allow**.
+Without Developer Mode everything else works; only notifications are off.
+A signed release that drops this requirement is planned.
+
+**Tip:** to avoid two pop-ups per notification, turn off *Show notification
+banners* for that app in *Settings → System → Notifications*. Its
+notifications still reach Island.
+
+### Uninstall
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Island\uninstall.ps1"
+```
+
+Your settings in `%APPDATA%\island` are kept; add `-RemoveSettings` to delete
+them too.
+
+## Privacy
+
+Island runs entirely on your PC. It makes no network connections and collects
+nothing. Notifications and media info are read only to be displayed.
+
+## Build from source
+
+You need [Rust](https://rustup.rs) (stable, MSVC toolchain) on Windows.
+
+```powershell
+cargo build --release
+cargo run --release
+```
+
+To get notifications while developing, register the package against your
+build once: see [packaging/README.md](packaging/README.md).
+
+To make a release zip: `.\packaging\make-release.ps1` (output in `dist\`).
+
+## License
+
+[MIT](LICENSE)
