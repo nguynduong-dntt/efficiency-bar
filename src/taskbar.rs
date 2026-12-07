@@ -26,6 +26,28 @@ pub enum Slot {
     Right,
 }
 
+impl Slot {
+    pub const ALL: [Slot; 4] = [Slot::Auto, Slot::Left, Slot::Center, Slot::Right];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Slot::Auto => "auto",
+            Slot::Left => "left",
+            Slot::Center => "center",
+            Slot::Right => "right",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Slot::Auto => "Auto",
+            Slot::Left => "Left",
+            Slot::Center => "Center",
+            Slot::Right => "Right",
+        }
+    }
+}
+
 /// The primary taskbar, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskbarInfo {

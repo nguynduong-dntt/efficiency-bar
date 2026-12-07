@@ -13,7 +13,8 @@ use crate::anim::spring::Spring;
 use crate::backdrop::{self, Backdrop};
 use crate::config::{self, Config, MonitorChoice};
 use crate::tray::{self, Command, MenuState, Tray};
-use crate::{autostart, clock, diag, fullscreen, open, watch};
+use crate::theme::color::Rgba;
+use crate::{autostart, clock, diag, fullscreen, open, settings, watch};
 use crate::alarms;
 use crate::island::state::{Action, Effect, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
@@ -374,6 +375,7 @@ pub fn run(config: Config) -> Result<()> {
                 solid: config.color,
                 wallpaper: None,
                 border: config.border,
+                blur_opacity: config.blur_opacity,
             },
         );
         APP.with(|a| {
@@ -445,6 +447,11 @@ pub fn run(config: Config) -> Result<()> {
         // Apply edits to the config file as soon as it's saved.
         if let Some(dir) = config::path().as_deref().and_then(|p| p.parent()) {
             watch::spawn(dir, hwnd, WM_APP_CONFIG);
+        }
+
+        // `island --settings` opens the Settings window right away.
+        if std::env::args().any(|a| a == "--settings") {
+            settings::open();
         }
 
         // Now-playing worker; it wakes us with WM_APP_MEDIA when state changes.
@@ -552,11 +559,12 @@ fn refresh_theme() {
             _ => None,
         };
         let inputs = theme::Inputs {
-            dark,
+            dark: a.config.mode.is_dark(dark),
             accent,
             solid: a.config.color,
             wallpaper,
             border: a.config.border,
+            blur_opacity: a.config.blur_opacity,
         };
         a.palette = theme::resolve(a.config.theme, &inputs);
         a.dirty = true;
@@ -830,18 +838,15 @@ fn run_command(hwnd: HWND, command: Command) {
             update_fullscreen();
         }
         Command::ToggleAutostart => autostart::set(!autostart::enabled()),
-        Command::OpenConfig => {
-            if let Some(path) = config::path() {
-                let path = HSTRING::from(path.as_os_str());
-                unsafe {
-                    ShellExecuteW(None, w!("open"), w!("notepad.exe"), &path, None, SW_SHOWNORMAL);
-                }
-            }
-        }
+        Command::OpenConfig => open_config_file(),
+        Command::OpenSettings => settings::open(),
         Command::Quit => unsafe {
+            settings::close();
             let _ = DestroyWindow(hwnd);
         },
     }
+    // Keep an open Settings window in step with menu and hotkey changes.
+    settings::refresh();
 }
 
 fn open_menu(hwnd: HWND) {
@@ -864,13 +869,59 @@ fn open_menu(hwnd: HWND) {
 /// The config file changed on disk: apply it (or keep the current settings
 /// and log why, if it has a mistake).
 fn apply_config_file() {
-    let new = match config::reload() {
-        Ok(c) => c,
-        Err(e) => {
-            diag::log(&format!("{e}; keeping the current settings"));
-            return;
+    match config::reload() {
+        Ok(new) => apply_config(new),
+        Err(e) => diag::log(&format!("{e}; keeping the current settings")),
+    }
+}
+
+/// The settings now in effect.
+pub fn current_config() -> Option<Config> {
+    with_app(|a| a.config.clone())
+}
+
+/// Change settings (from the Settings window): apply right away and save
+/// what changed to the config file.
+pub fn change_config(edit: impl FnOnce(&mut Config)) {
+    let Some(old) = current_config() else { return };
+    let mut new = old.clone();
+    edit(&mut new);
+    commit_config(&old, new);
+}
+
+/// Save what differs from `old` and apply `new` (for edits that were
+/// previewed first, like dragging in the color picker).
+pub fn commit_config(old: &Config, new: Config) {
+    config::save_changes(old, &new);
+    apply_config(new);
+}
+
+/// Show an accent color live without saving (while dragging in the picker).
+pub fn preview_color(color: Rgba) {
+    with_app(|a| {
+        a.config.color = color;
+        a.config.theme = ThemeKind::Accent;
+    });
+    refresh_theme();
+}
+
+/// Use the island's text renderer (the Settings window draws with it too).
+pub fn with_text<R>(f: impl FnOnce(&mut TextRenderer) -> R) -> Option<R> {
+    with_app(|a| f(&mut a.text))
+}
+
+/// Open config.toml in Notepad.
+pub fn open_config_file() {
+    if let Some(path) = config::path() {
+        let path = HSTRING::from(path.as_os_str());
+        unsafe {
+            ShellExecuteW(None, w!("open"), w!("notepad.exe"), &path, None, SW_SHOWNORMAL);
         }
-    };
+    }
+}
+
+/// Apply a full set of settings: layout, theme, clock, full-screen rules.
+fn apply_config(new: Config) {
     let Some((old, backdrop)) = with_app(|a| (a.config.clone(), a.backdrop)) else { return };
     if new == old {
         return; // our own save, or a no-op edit
@@ -893,7 +944,8 @@ fn apply_config_file() {
     if let Some(hwnd) = with_app(|a| a.hwnd) {
         update_clock(hwnd);
     }
-    diag::log("settings reloaded");
+    settings::refresh();
+    diag::log("settings applied");
 }
 
 /// Put the island back on top of the topmost band (above the taskbar), with

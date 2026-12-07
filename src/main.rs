@@ -13,6 +13,7 @@ mod island;
 mod open;
 mod placement;
 mod render;
+mod settings;
 mod sources;
 mod taskbar;
 mod text;

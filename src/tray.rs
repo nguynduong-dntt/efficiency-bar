@@ -150,9 +150,11 @@ pub enum Command {
     ToggleFullscreenHide,
     ToggleAutostart,
     OpenConfig,
+    OpenSettings,
     Quit,
 }
 
+const ID_SETTINGS: usize = 90;
 const THEME_BASE: usize = 100;
 const ANCHOR_BASE: usize = 200;
 const ID_TASKBAR: usize = 300;
@@ -169,6 +171,7 @@ fn decode(id: usize) -> Option<Command> {
         ID_FULLSCREEN => Some(Command::ToggleFullscreenHide),
         ID_AUTOSTART => Some(Command::ToggleAutostart),
         ID_CONFIG => Some(Command::OpenConfig),
+        ID_SETTINGS => Some(Command::OpenSettings),
         ID_QUIT => Some(Command::Quit),
         _ if (THEME_BASE..THEME_BASE + ThemeKind::ALL.len()).contains(&id) => {
             Some(Command::Theme(ThemeKind::ALL[id - THEME_BASE]))
@@ -211,6 +214,8 @@ unsafe fn radio_submenu(parent: HMENU, label: &str, base: usize, labels: &[&str]
 pub fn show_menu(hwnd: HWND, state: &MenuState) -> Option<Command> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        item(menu, ID_SETTINGS, "Settings…", false);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let themes: Vec<&str> = ThemeKind::ALL.iter().map(|t| t.label()).collect();
         let theme_i = ThemeKind::ALL.iter().position(|t| *t == state.theme).unwrap_or(0);
         radio_submenu(menu, "Theme", THEME_BASE, &themes, theme_i);

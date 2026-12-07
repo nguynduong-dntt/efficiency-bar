@@ -70,6 +70,14 @@ pub enum El {
     Progress { rect: R, frac: f32, color: Rgba, track: Rgba },
     /// A standalone icon; `s` is its half-size.
     Icon { cx: f32, cy: f32, s: f32, glyph: Glyph, color: Rgba },
+    /// Color picker: saturation (left→right) × brightness (top→bottom) at `hue`.
+    SvSquare { rect: R, hue: f32 },
+    /// Color picker: the hue spectrum, left to right.
+    HueBar { rect: R },
+    /// Color picker: transparent → `color`, over a checkerboard.
+    AlphaBar { rect: R, color: Rgba },
+    /// A rounded outline (focus ring).
+    Outline { rect: R, radius: f32, width: f32, color: Rgba },
 }
 
 /// Width of the `Bars` element.

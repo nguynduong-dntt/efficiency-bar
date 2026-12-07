@@ -6,7 +6,7 @@
 
 use crate::placement::Anchor;
 use crate::taskbar::Slot;
-use crate::theme::ThemeKind;
+use crate::theme::{Mode, ThemeKind};
 use crate::theme::color::Rgba;
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -31,14 +31,20 @@ corner_radius = 8
 # Subtle 1px hairline border, like Windows 11 flyouts.
 border = true
 
-# opaque   - solid dark/light surface, follows Windows light/dark mode
+# opaque   - solid dark/light surface
 # blur     - acrylic: blurs whatever is behind the island
 # clear    - no fill, just an outline
-# solid    - the color below
+# accent   - the color below
 # adaptive - tinted from your wallpaper, with contrasting text
 theme = "opaque"
 
-# Fill for the "solid" theme: #RRGGBB, or #RRGGBBAA for transparency.
+# Light or dark surfaces: system (follow Windows) | light | dark
+mode = "system"
+
+# Blur theme: 0 = clear glass … 100 = solid.
+blur_opacity = 0
+
+# Fill for the "accent" theme: #RRGGBB, or #RRGGBBAA for transparency.
 color = "#2B5797"
 
 # Dock the island inside the taskbar instead of at `anchor`
@@ -97,6 +103,8 @@ pub struct Config {
     pub corner_radius: f32,
     pub border: bool,
     pub theme: ThemeKind,
+    pub mode: Mode,
+    pub blur_opacity: u8,
     pub color: Rgba,
     pub taskbar: bool,
     pub taskbar_slot: Slot,
@@ -117,6 +125,8 @@ impl Default for Config {
             corner_radius: 8.0,
             border: true,
             theme: ThemeKind::Opaque,
+            mode: Mode::System,
+            blur_opacity: 0,
             color: Rgba::rgb(0x2B, 0x57, 0x97),
             taskbar: false,
             taskbar_slot: Slot::Auto,
@@ -136,7 +146,46 @@ impl Config {
         self.height = self.height.clamp(20.0, 400.0);
         self.margin = self.margin.clamp(0.0, 200.0);
         self.corner_radius = self.corner_radius.clamp(4.0, 16.0);
+        self.blur_opacity = self.blur_opacity.min(100);
         self
+    }
+}
+
+/// Every setting that differs between `old` and `new`, as (key, TOML value).
+/// Alarms are saved by the island itself, so they're left out.
+pub fn changes(old: &Config, new: &Config) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let list = |v: &[String]| format!("[{}]", v.iter().map(|s| quoted(s)).collect::<Vec<_>>().join(", "));
+    macro_rules! diff {
+        ($field:ident, $fmt:expr) => {
+            if old.$field != new.$field {
+                out.push((stringify!($field), $fmt(&new.$field)));
+            }
+        };
+    }
+    diff!(anchor, |a: &Anchor| quoted(a.as_str()));
+    diff!(margin, |v: &f32| v.to_string());
+    diff!(width, |v: &f32| v.to_string());
+    diff!(height, |v: &f32| v.to_string());
+    diff!(corner_radius, |v: &f32| v.to_string());
+    diff!(border, |v: &bool| v.to_string());
+    diff!(theme, |t: &ThemeKind| quoted(t.as_str()));
+    diff!(mode, |m: &Mode| quoted(m.as_str()));
+    diff!(blur_opacity, |v: &u8| v.to_string());
+    diff!(color, |c: &Rgba| quoted(&c.to_hex()));
+    diff!(taskbar, |v: &bool| v.to_string());
+    diff!(taskbar_slot, |s: &Slot| quoted(s.as_str()));
+    diff!(monitor, |m: &MonitorChoice| quoted(m.as_str()));
+    diff!(hide_in_fullscreen, |v: &bool| v.to_string());
+    diff!(fullscreen_exceptions, |v: &Vec<String>| list(v));
+    diff!(show_clock, |v: &bool| v.to_string());
+    out
+}
+
+/// Save every setting that changed from `old` to `new`.
+pub fn save_changes(old: &Config, new: &Config) {
+    for (key, value) in changes(old, new) {
+        save(key, &value);
     }
 }
 
@@ -242,7 +291,7 @@ mod tests {
     #[test]
     fn theme_and_color() {
         let cfg = parse("theme = \"solid\"\ncolor = \"#FF8800\"").unwrap();
-        assert_eq!(cfg.theme, ThemeKind::Solid);
+        assert_eq!(cfg.theme, ThemeKind::Accent);
         assert_eq!(cfg.color, Rgba::rgb(0xFF, 0x88, 0x00));
         assert!(parse(r#"color = "orange""#).is_err());
         assert!(parse(r#"theme = "glass""#).is_err());
@@ -277,6 +326,33 @@ mod tests {
         let out = set_value("# theme = \"solid\"\n", "theme", &quoted("clear"));
         assert_eq!(out, "# theme = \"solid\"\ntheme = \"clear\"\n");
         assert_eq!(parse(&out).unwrap().theme, ThemeKind::Clear);
+    }
+
+    #[test]
+    fn every_changed_setting_saves_and_reloads() {
+        let old = Config::default();
+        let new = Config {
+            anchor: Anchor::BottomRight,
+            corner_radius: 12.0,
+            border: false,
+            theme: ThemeKind::Accent,
+            mode: Mode::Dark,
+            blur_opacity: 75,
+            color: Rgba::rgb(0xFF, 0x88, 0x00).with_alpha(0xCC),
+            taskbar: true,
+            taskbar_slot: Slot::Center,
+            monitor: MonitorChoice::Active,
+            hide_in_fullscreen: false,
+            fullscreen_exceptions: vec!["vlc".into()],
+            show_clock: false,
+            ..old.clone()
+        };
+        let mut text = DEFAULT_TOML.to_string();
+        for (key, value) in changes(&old, &new) {
+            text = set_value(&text, key, &value);
+        }
+        assert_eq!(parse(&text).unwrap(), new);
+        assert!(changes(&new, &new).is_empty());
     }
 
     #[test]

@@ -132,6 +132,8 @@ pub enum Action {
     AlarmDelete(usize),
     /// A ringing alarm: ring again in 5 minutes.
     Snooze,
+    /// A control in the Settings window (handled there, not by the island).
+    Setting(crate::settings::Cmd),
 }
 
 /// The timer squeezed in beside music.
@@ -639,6 +641,7 @@ impl Island {
                     return Some(Effect::SaveAlarms);
                 }
             }
+            Action::Setting(_) => {}
         }
         None
     }

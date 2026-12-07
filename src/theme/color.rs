@@ -78,6 +78,53 @@ impl Rgba {
         }
     }
 
+    /// "#RRGGBB", or "#RRGGBBAA" when not fully opaque.
+    pub fn to_hex(self) -> String {
+        if self.a == 255 {
+            format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02X}{:02X}{:02X}{:02X}", self.r, self.g, self.b, self.a)
+        }
+    }
+
+    /// Hue (0..360), saturation and value (0..1).
+    pub fn to_hsv(self) -> (f32, f32, f32) {
+        let (r, g, b) = (self.r as f32 / 255.0, self.g as f32 / 255.0, self.b as f32 / 255.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let h = if d == 0.0 {
+            0.0
+        } else if max == r {
+            60.0 * ((g - b) / d).rem_euclid(6.0)
+        } else if max == g {
+            60.0 * ((b - r) / d + 2.0)
+        } else {
+            60.0 * ((r - g) / d + 4.0)
+        };
+        let s = if max == 0.0 { 0.0 } else { d / max };
+        (h, s, max)
+    }
+
+    /// From hue (degrees), saturation and value (0..1), fully opaque.
+    pub fn from_hsv(h: f32, s: f32, v: f32) -> Rgba {
+        let h = h.rem_euclid(360.0);
+        let (s, v) = (s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = v - c;
+        let (r, g, b) = match (h / 60.0) as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let to = |f: f32| ((f + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+        Rgba::rgb(to(r), to(g), to(b))
+    }
+
     /// Packed 0xAABBGGRR, the layout DWM's accent policy expects.
     pub fn to_abgr(self) -> u32 {
         (self.a as u32) << 24 | (self.b as u32) << 16 | (self.g as u32) << 8 | self.r as u32
@@ -123,6 +170,28 @@ mod tests {
             let c = Rgba::rgb(v, v, v);
             assert!(c.contrast(c.best_text()) >= 4.5, "gray {v}");
         }
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let c = Rgba::rgb(0x2B, 0x57, 0x97);
+        assert_eq!(c.to_hex(), "#2B5797");
+        assert_eq!(Rgba::parse(&c.to_hex()), Ok(c));
+        let t = c.with_alpha(0x80);
+        assert_eq!(t.to_hex(), "#2B579780");
+        assert_eq!(Rgba::parse(&t.to_hex()), Ok(t));
+    }
+
+    #[test]
+    fn hsv_round_trip() {
+        for c in [Rgba::rgb(255, 0, 0), Rgba::rgb(0, 128, 255), Rgba::rgb(43, 87, 151), Rgba::rgb(200, 200, 200), BLACK, WHITE] {
+            let (h, s, v) = c.to_hsv();
+            let back = Rgba::from_hsv(h, s, v);
+            for (a, b) in [(c.r, back.r), (c.g, back.g), (c.b, back.b)] {
+                assert!((a as i32 - b as i32).abs() <= 1, "{c:?} -> {back:?}");
+            }
+        }
+        assert_eq!(Rgba::from_hsv(120.0, 1.0, 1.0), Rgba::rgb(0, 255, 0));
     }
 
     #[test]

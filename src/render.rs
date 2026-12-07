@@ -202,6 +202,61 @@ pub fn draw_content(
                 }
             }
             El::Icon { cx, cy, s, glyph, color } => draw_glyph(pm, mask, *glyph, *cx, *cy, *s, fade(*color), to_px),
+            El::SvSquare { rect, hue } => {
+                let hue = *hue;
+                fill_pixels(pm, px_rect(rect, r, scale), |u, v| Rgba::from_hsv(hue, u, 1.0 - v));
+            }
+            El::HueBar { rect } => {
+                fill_pixels(pm, px_rect(rect, r, scale), |u, _| Rgba::from_hsv(u * 360.0, 1.0, 1.0));
+            }
+            El::AlphaBar { rect, color } => {
+                let (rect_px, cell) = (px_rect(rect, r, scale), (6.0 * scale).max(3.0));
+                let base = *color;
+                fill_pixels_at(pm, rect_px, |u, _, x, y| {
+                    // Checkerboard showing through the transparent end.
+                    let light = ((x / cell) as i32 + (y / cell) as i32) % 2 == 0;
+                    let check = if light { Rgba::rgb(204, 204, 204) } else { Rgba::rgb(150, 150, 150) };
+                    check.mix(Rgba { a: 255, ..base }, u)
+                });
+            }
+            El::Outline { rect, radius, width, color } => {
+                if let Some(edge) = rounded_rect(rect.x, rect.y, rect.w, rect.h, *radius) {
+                    set_rgba(&mut paint, fade(*color));
+                    let stroke = Stroke { width: *width, ..Stroke::default() };
+                    pm.stroke_path(&edge, &paint, &stroke, to_px, mask);
+                }
+            }
+        }
+    }
+}
+
+/// A DIP rect on the island/window at `r` → whole canvas pixels (x0, y0, x1, y1).
+fn px_rect(rect: &crate::ui::R, r: IslandRect, scale: f32) -> (i32, i32, i32, i32) {
+    (
+        (r.x + rect.x * scale).round() as i32,
+        (r.y + rect.y * scale).round() as i32,
+        (r.x + (rect.x + rect.w) * scale).round() as i32,
+        (r.y + (rect.y + rect.h) * scale).round() as i32,
+    )
+}
+
+/// Paint every pixel of a rect with `color(u, v)` (0..1 across and down).
+fn fill_pixels(pm: &mut Pixmap, rect: (i32, i32, i32, i32), color: impl Fn(f32, f32) -> Rgba) {
+    fill_pixels_at(pm, rect, |u, v, _, _| color(u, v));
+}
+
+/// Like `fill_pixels`, also passing the pixel position within the rect.
+fn fill_pixels_at(pm: &mut Pixmap, (x0, y0, x1, y1): (i32, i32, i32, i32), color: impl Fn(f32, f32, f32, f32) -> Rgba) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (w, h) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
+    let stride = pm.width() as usize;
+    let data = pm.data_mut();
+    for y in y0.max(0)..y1.min(ph) {
+        for x in x0.max(0)..x1.min(pw) {
+            let (lx, ly) = ((x - x0) as f32, (y - y0) as f32);
+            let c = color(lx / (w - 1.0).max(1.0), ly / (h - 1.0).max(1.0), lx, ly);
+            let i = (y as usize * stride + x as usize) * 4;
+            data[i..i + 4].copy_from_slice(&[c.r, c.g, c.b, 255]);
         }
     }
 }
