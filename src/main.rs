@@ -4,9 +4,13 @@
 mod anim;
 mod backdrop;
 mod config;
+mod island;
 mod placement;
 mod render;
+mod sources;
+mod text;
 mod theme;
+mod ui;
 mod window;
 
 fn main() {
@@ -15,9 +19,8 @@ fn main() {
         eprintln!("island: config at {}", path.display());
     }
     eprintln!(
-        "island: click to expand/collapse, right-click to quit\n\
-         island: Ctrl+Alt+I cycles idle/compact/expanded, Ctrl+Alt+P cycles positions,\n\
-         island: Ctrl+Alt+T cycles themes"
+        "island: click to expand (start a timer from there), right-click to quit\n\
+         island: Ctrl+Alt+P cycles positions, Ctrl+Alt+T cycles themes"
     );
 
     if let Err(e) = window::run(config) {

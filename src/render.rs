@@ -1,8 +1,10 @@
 //! CPU rendering of the island with tiny-skia.
 
+use crate::text::TextRenderer;
 use crate::theme::Palette;
 use crate::theme::color::Rgba;
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use crate::ui::{Align, El, Glyph};
+use tiny_skia::{FillRule, LineCap, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 fn set_rgba(paint: &mut Paint, c: Rgba) {
     paint.set_color_rgba8(c.r, c.g, c.b, c.a);
@@ -67,6 +69,131 @@ pub fn draw_frame(pm: &mut Pixmap, r: IslandRect, radius: f32, palette: &Palette
             set_rgba(&mut paint, border);
             let stroke = Stroke { width, ..Stroke::default() };
             pm.stroke_path(&edge, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+/// A mask that clips content to the island's rounded shape.
+pub fn island_mask(pm: &Pixmap, r: IslandRect, radius: f32) -> Option<Mask> {
+    let mut mask = Mask::new(pm.width(), pm.height())?;
+    let shape = rounded_rect(r.x, r.y, r.w, r.h, radius)?;
+    mask.fill_path(&shape, FillRule::Winding, true, Transform::identity());
+    Some(mask)
+}
+
+/// Draw laid-out content (island-local DIPs) onto the island at `r`,
+/// clipped by `mask` and faded by `alpha` (0..=1).
+pub fn draw_content(
+    pm: &mut Pixmap,
+    mask: Option<&Mask>,
+    text: &mut TextRenderer,
+    els: &[El],
+    r: IslandRect,
+    scale: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let fade = |c: Rgba| c.with_alpha((c.a as f32 * alpha.min(1.0)).round() as u8);
+    // Island-local DIPs → canvas pixels.
+    let to_px = Transform::from_row(scale, 0.0, 0.0, scale, r.x, r.y);
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+
+    for el in els {
+        match el {
+            El::Text { x, cy, size, weight, text: s, color, align } => {
+                let x_align = match align {
+                    Align::Left => 0.0,
+                    Align::Right => 1.0,
+                };
+                let (px, py) = (r.x + x * scale, r.y + cy * scale);
+                text.draw(pm, mask, s, px, py, x_align, size * scale, *weight, fade(*color));
+            }
+            El::Ring { cx, cy, r: radius, width, progress, color, track } => {
+                let stroke = Stroke { width: *width, line_cap: LineCap::Round, ..Stroke::default() };
+                if let Some(circle) = PathBuilder::from_circle(*cx, *cy, *radius) {
+                    set_rgba(&mut paint, fade(*track));
+                    pm.stroke_path(&circle, &paint, &stroke, to_px, mask);
+                }
+                if let Some(arc) = arc(*cx, *cy, *radius, *progress) {
+                    set_rgba(&mut paint, fade(*color));
+                    pm.stroke_path(&arc, &paint, &stroke, to_px, mask);
+                }
+            }
+            El::Button { rect, fill, label, glyph, fg, .. } => {
+                let round = if (rect.w - rect.h).abs() < 0.5 { rect.w / 2.0 } else { 8.0 };
+                if let Some(shape) = rounded_rect(rect.x, rect.y, rect.w, rect.h, round) {
+                    set_rgba(&mut paint, fade(*fill));
+                    pm.fill_path(&shape, &paint, FillRule::Winding, to_px, mask);
+                }
+                let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+                if let Some(g) = glyph {
+                    draw_glyph(pm, mask, *g, cx, cy, rect.h * 0.36, fade(*fg), to_px);
+                }
+                if let Some(s) = label {
+                    let (px, py) = (r.x + cx * scale, r.y + cy * scale);
+                    text.draw(pm, mask, s, px, py, 0.5, 13.0 * scale, 600, fade(*fg));
+                }
+            }
+        }
+    }
+}
+
+/// A clockwise arc from 12 o'clock covering `progress` of the circle,
+/// as a fine polyline (smooth once anti-aliased).
+fn arc(cx: f32, cy: f32, r: f32, progress: f32) -> Option<Path> {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return None;
+    }
+    let steps = ((p * 96.0).ceil() as usize).max(2);
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * p * i as f32 / steps as f32;
+        let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+        if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+    }
+    pb.finish()
+}
+
+/// Icon glyphs, `s` = half-size, centered on (cx, cy).
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph(pm: &mut Pixmap, mask: Option<&Mask>, g: Glyph, cx: f32, cy: f32, s: f32, color: Rgba, t: Transform) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    set_rgba(&mut paint, color);
+    match g {
+        Glyph::Play => {
+            // Optically centered: nudge right since the triangle's mass is left.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - s * 0.7, cy - s);
+            pb.line_to(cx + s * 1.0, cy);
+            pb.line_to(cx - s * 0.7, cy + s);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                pm.fill_path(&path, &paint, FillRule::Winding, t, mask);
+            }
+        }
+        Glyph::Pause => {
+            for x in [cx - s * 0.75, cx + s * 0.25] {
+                if let Some(bar) = rounded_rect(x, cy - s, s * 0.5, s * 2.0, s * 0.15) {
+                    pm.fill_path(&bar, &paint, FillRule::Winding, t, mask);
+                }
+            }
+        }
+        Glyph::Close => {
+            let k = s * 0.75;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - k, cy - k);
+            pb.line_to(cx + k, cy + k);
+            pb.move_to(cx + k, cy - k);
+            pb.line_to(cx - k, cy + k);
+            if let Some(path) = pb.finish() {
+                let stroke = Stroke { width: 2.0, line_cap: LineCap::Round, ..Stroke::default() };
+                pm.stroke_path(&path, &paint, &stroke, t, mask);
+            }
         }
     }
 }

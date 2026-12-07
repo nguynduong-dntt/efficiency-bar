@@ -11,10 +11,13 @@
 use crate::anim::shape::{self, IslandShape, Mode};
 use crate::backdrop::{self, Backdrop};
 use crate::config::Config;
+use crate::island::state::{Action, Event, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
+use crate::text::TextRenderer;
 use crate::theme::adaptive::Wallpaper;
 use crate::theme::{self, Palette, ThemeKind, system};
+use crate::ui::{self, El};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::time::Instant;
@@ -22,14 +25,13 @@ use tiny_skia::Pixmap;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Result, w};
 
-/// Ctrl+Alt+I: cycle idle → compact → expanded (debug until real activities land).
-const HOTKEY_MODE: i32 = 1;
 /// Ctrl+Alt+P: cycle the six screen positions.
 const HOTKEY_ANCHOR: i32 = 2;
 /// Ctrl+Alt+T: cycle themes.
@@ -43,6 +45,18 @@ const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 /// Collapse an expanded island this long after the cursor leaves it.
 const COLLAPSE_TIMER: usize = 1;
 const COLLAPSE_AFTER_MS: u32 = 2500;
+
+/// Refresh live content (timer digits, ring) while an activity is running.
+const TICK_TIMER: usize = 2;
+const TICK_MS: u32 = 250;
+
+/// Content crossfade when the view changes, in seconds: the old content fades
+/// out quickly while the shape starts moving, the new content fades in as the
+/// shape arrives.
+const FADE_OUT: f32 = 0.12;
+const FADE_IN_START: f32 = 0.10;
+const FADE_IN: f32 = 0.22;
+const FADE_TOTAL: f32 = FADE_IN_START + FADE_IN;
 
 /// The window canvas on screen, in physical pixels.
 #[derive(Debug, Clone, Copy)]
@@ -118,10 +132,15 @@ struct App {
     hwnd: HWND,
     config: Config,
     anchor: Anchor,
-    /// What the island is showing right now.
-    mode: Mode,
-    /// What it falls back to when an expanded view closes.
-    resting: Mode,
+    /// Live activities and expanded/collapsed state.
+    island: Island,
+    /// The view drawn last frame, and the one being faded out (with when).
+    view: View,
+    fade_from: Option<(View, Instant)>,
+    /// Last frame's content and where the island was, for click hit-testing.
+    content: Vec<El>,
+    content_rect: Option<(IslandRect, f32)>,
+    text: TextRenderer,
     hovered: bool,
     shape: IslandShape,
     layout: Option<Layout>,
@@ -147,20 +166,13 @@ enum BackdropOp {
 
 impl App {
     fn busy(&self) -> bool {
-        self.dirty || !self.shape.settled()
+        self.dirty || !self.shape.settled() || self.fade_from.is_some()
     }
 
     fn retarget(&mut self) {
-        let (w, h) = shape::size_for(self.mode, self.config.width, self.config.height, self.hovered);
+        let mode = self.island.mode();
+        let (w, h) = shape::size_for(mode, self.config.width, self.config.height, self.hovered);
         self.shape.set_target(w, h);
-    }
-
-    fn set_mode(&mut self, mode: Mode) {
-        self.mode = mode;
-        if mode != Mode::Expanded {
-            self.resting = mode;
-        }
-        self.retarget();
     }
 }
 
@@ -216,6 +228,7 @@ pub fn run(config: Config) -> Result<()> {
         )?;
 
         let shape = IslandShape::new(config.width, config.height);
+        let text = TextRenderer::new();
         let palette = theme::resolve(
             config.theme,
             &theme::Inputs {
@@ -236,8 +249,12 @@ pub fn run(config: Config) -> Result<()> {
                 backdrop,
                 backdrop_shown: false,
                 config,
-                mode: Mode::Idle,
-                resting: Mode::Idle,
+                island: Island::default(),
+                view: View::Empty,
+                fade_from: None,
+                content: Vec::new(),
+                content_rect: None,
+                text,
                 hovered: false,
                 shape,
                 layout: None,
@@ -254,7 +271,6 @@ pub fn run(config: Config) -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         for (id, key, name) in [
-            (HOTKEY_MODE, 'I', "Ctrl+Alt+I"),
             (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P"),
             (HOTKEY_THEME, 'T', "Ctrl+Alt+T"),
         ] {
@@ -398,9 +414,40 @@ fn frame() -> Result<()> {
             IslandRect { x, y, w, h }
         };
 
+        // Which content to show, and crossfade when its layout changes.
+        let view = app.island.view(now);
+        if view.same_kind(&app.view) {
+            app.view = view;
+        } else {
+            let old = std::mem::replace(&mut app.view, view);
+            app.fade_from = Some((old, now));
+        }
+        let (old_view, old_alpha, new_alpha) = match &app.fade_from {
+            Some((old, start)) => {
+                let t = (now - *start).as_secs_f32();
+                let out = (1.0 - t / FADE_OUT).max(0.0);
+                let fade_in = ((t - FADE_IN_START) / FADE_IN).clamp(0.0, 1.0);
+                (Some(old.clone()), out, fade_in)
+            }
+            None => (None, 0.0, 1.0),
+        };
+        if app.fade_from.as_ref().is_some_and(|(_, start)| (now - *start).as_secs_f32() >= FADE_TOTAL) {
+            app.fade_from = None;
+        }
+        // Lay content out for the island's current size; it's clipped to the shape.
+        let content = ui::layout(&app.view, wd, hd, &app.palette);
+
         let radius = app.config.corner_radius * s;
         let pixmap = app.pixmap.as_mut()?;
         render::draw_frame(pixmap, rect, radius, &app.palette, s);
+        let mask = render::island_mask(pixmap, rect, radius);
+        if let Some(old) = old_view {
+            let old_content = ui::layout(&old, wd, hd, &app.palette);
+            render::draw_content(pixmap, mask.as_ref(), &mut app.text, &old_content, rect, s, old_alpha);
+        }
+        render::draw_content(pixmap, mask.as_ref(), &mut app.text, &content, rect, s, new_alpha);
+        app.content = content;
+        app.content_rect = Some((rect, s));
         let surface = app.surface.as_mut()?;
         render::to_bgra(pixmap, surface.pixels());
 
@@ -474,6 +521,28 @@ fn cancel_collapse(hwnd: HWND) {
     }
 }
 
+/// Run the content clock only while something live is on the island.
+fn sync_tick(hwnd: HWND) {
+    let needed = with_app(|a| a.island.needs_tick()).unwrap_or(false);
+    unsafe {
+        if needed {
+            SetTimer(Some(hwnd), TICK_TIMER, TICK_MS, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TICK_TIMER);
+        }
+    }
+}
+
+fn apply(hwnd: HWND, action: Action) {
+    cancel_collapse(hwnd);
+    with_app(|a| {
+        a.island.handle(action, Instant::now());
+        a.retarget();
+        a.dirty = true;
+    });
+    sync_tick(hwnd);
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
@@ -501,43 +570,55 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            let expanded = with_app(|a| {
+            let collapse = with_app(|a| {
                 a.hovered = false;
                 a.retarget();
-                a.mode == Mode::Expanded
+                a.island.expanded() && a.island.can_auto_collapse()
             });
-            if expanded == Some(true) {
+            if collapse == Some(true) {
                 unsafe { SetTimer(Some(hwnd), COLLAPSE_TIMER, COLLAPSE_AFTER_MS, None) };
             }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == COLLAPSE_TIMER => {
             cancel_collapse(hwnd);
-            with_app(|a| {
-                let resting = a.resting;
-                a.set_mode(resting);
-            });
+            if with_app(|a| a.island.can_auto_collapse()) == Some(true) {
+                apply(hwnd, Action::Collapse);
+            }
             LRESULT(0)
         }
-        // Click toggles the expanded view.
-        WM_LBUTTONUP => {
-            cancel_collapse(hwnd);
-            with_app(|a| {
-                let next = if a.mode == Mode::Expanded { a.resting } else { Mode::Expanded };
-                a.set_mode(next);
+        WM_TIMER if wparam.0 == TICK_TIMER => {
+            let event = with_app(|a| {
+                let event = a.island.tick(Instant::now());
+                a.retarget();
+                a.dirty = true;
+                event
             });
+            if event.flatten() == Some(Event::TimerFinished) {
+                cancel_collapse(hwnd);
+                unsafe {
+                    let _ = MessageBeep(MB_ICONASTERISK);
+                }
+            }
+            sync_tick(hwnd);
+            LRESULT(0)
+        }
+        // Click a button to run its action; click anywhere else to expand/collapse.
+        WM_LBUTTONUP => {
+            let (x, y) = ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
+            let action = with_app(|a| {
+                let on_button = a
+                    .content_rect
+                    .and_then(|(r, s)| ui::hit(&a.content, (x - r.x) / s, (y - r.y) / s));
+                on_button.unwrap_or(if a.island.expanded() { Action::Collapse } else { Action::Expand })
+            });
+            if let Some(action) = action {
+                apply(hwnd, action);
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
             match wparam.0 as i32 {
-                HOTKEY_MODE => {
-                    cancel_collapse(hwnd);
-                    with_app(|a| {
-                        let next = a.mode.next();
-                        a.set_mode(next);
-                        eprintln!("island: mode -> {next:?}");
-                    });
-                }
                 HOTKEY_ANCHOR => {
                     with_app(|a| {
                         a.anchor = a.anchor.next();

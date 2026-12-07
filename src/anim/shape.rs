@@ -14,16 +14,6 @@ pub enum Mode {
     Expanded,
 }
 
-impl Mode {
-    pub fn next(self) -> Mode {
-        match self {
-            Mode::Idle => Mode::Compact,
-            Mode::Compact => Mode::Expanded,
-            Mode::Expanded => Mode::Idle,
-        }
-    }
-}
-
 /// Extra size while the cursor is over a collapsed island.
 const HOVER_GROW: (f32, f32) = (8.0, 2.0);
 
