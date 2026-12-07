@@ -4,6 +4,7 @@
 mod anim;
 mod backdrop;
 mod config;
+mod diag;
 mod island;
 mod placement;
 mod render;
