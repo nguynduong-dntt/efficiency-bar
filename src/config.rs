@@ -1,4 +1,8 @@
 //! User configuration, stored at `%APPDATA%\island\config.toml`.
+//!
+//! The file is watched and re-applied whenever it's saved. Changes made from
+//! the tray menu or hotkeys are written back by editing just that one line,
+//! so your comments and layout are kept.
 
 use crate::placement::Anchor;
 use crate::taskbar::Slot;
@@ -9,6 +13,7 @@ use std::path::PathBuf;
 
 /// Written to disk the first time Island runs.
 const DEFAULT_TOML: &str = r##"# Island configuration. Sizes are in logical pixels (scaled with display DPI).
+# Changes apply as soon as you save this file.
 
 # top-center | top-left | top-right | bottom-center | bottom-left | bottom-right
 anchor = "top-center"
@@ -43,7 +48,32 @@ taskbar = false
 # Where in the taskbar: auto | left | center | right
 # (auto = next to the tray, or centered if your taskbar icons are left-aligned)
 taskbar_slot = "auto"
+
+# Which monitor: primary | active (the monitor of the window you're using)
+monitor = "primary"
+
+# Get out of the way while a full-screen app (game, video, F11) is in front.
+hide_in_fullscreen = true
 "##;
+
+/// Which monitor the island lives on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonitorChoice {
+    #[default]
+    Primary,
+    /// Follow the monitor of the foreground window.
+    Active,
+}
+
+impl MonitorChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MonitorChoice::Primary => "primary",
+            MonitorChoice::Active => "active",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
@@ -58,6 +88,8 @@ pub struct Config {
     pub color: Rgba,
     pub taskbar: bool,
     pub taskbar_slot: Slot,
+    pub monitor: MonitorChoice,
+    pub hide_in_fullscreen: bool,
 }
 
 impl Default for Config {
@@ -73,6 +105,8 @@ impl Default for Config {
             color: Rgba::rgb(0x2B, 0x57, 0x97),
             taskbar: false,
             taskbar_slot: Slot::Auto,
+            monitor: MonitorChoice::Primary,
+            hide_in_fullscreen: true,
         }
     }
 }
@@ -92,34 +126,74 @@ pub fn path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("island").join("config.toml"))
 }
 
-/// Load the config, creating the default file if none exists.
+/// Load the config at startup, creating the default file if none exists.
 /// Parse errors are reported and fall back to defaults.
 pub fn load() -> Config {
     let Some(path) = path() else {
         return Config::default();
     };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match parse(&text) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                eprintln!("island: error in {}: {e}\nUsing defaults.", path.display());
-                Config::default()
-            }
-        },
-        Err(_) => {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Err(e) = std::fs::write(&path, DEFAULT_TOML) {
-                eprintln!("island: could not write {}: {e}", path.display());
-            }
-            Config::default()
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
+        if let Err(e) = std::fs::write(&path, DEFAULT_TOML) {
+            crate::diag::log(&format!("could not write {}: {e}", path.display()));
+        }
+        return Config::default();
     }
+    reload().unwrap_or_else(|e| {
+        crate::diag::log(&format!("{e}; using defaults"));
+        Config::default()
+    })
+}
+
+/// Re-read the file after it changed. On a mistake, the error says what's
+/// wrong and the caller keeps the current settings.
+pub fn reload() -> Result<Config, String> {
+    let path = path().ok_or("no %APPDATA%")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    parse(&text).map_err(|e| format!("error in {}: {e}", path.display()))
 }
 
 fn parse(text: &str) -> Result<Config, toml::de::Error> {
     toml::from_str::<Config>(text).map(Config::sanitized)
+}
+
+/// Save one setting (`value` is already TOML, e.g. `"\"blur\""` or `"true"`),
+/// keeping the rest of the file, comments included, as it is.
+pub fn save(key: &str, value: &str) {
+    let Some(path) = path() else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_TOML.to_string());
+    if let Err(e) = std::fs::write(&path, set_value(&text, key, value)) {
+        crate::diag::log(&format!("could not save {key} to {}: {e}", path.display()));
+    }
+}
+
+/// Replace the `key = …` line (or append one if missing).
+fn set_value(text: &str, key: &str, value: &str) -> String {
+    let mut done = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let t = line.trim_start();
+            let is_key = !t.starts_with('#') && t.strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='));
+            if is_key && !done {
+                done = true;
+                format!("{key} = {value}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !done {
+        lines.push(format!("{key} = {value}"));
+    }
+    lines.join("\n") + "\n"
+}
+
+/// A TOML string literal.
+pub fn quoted(s: &str) -> String {
+    format!("\"{s}\"")
 }
 
 #[cfg(test)]
@@ -136,6 +210,7 @@ mod tests {
         let cfg = parse(r#"anchor = "bottom-right""#).unwrap();
         assert_eq!(cfg.anchor, Anchor::BottomRight);
         assert_eq!(cfg.width, 200.0);
+        assert!(cfg.hide_in_fullscreen);
     }
 
     #[test]
@@ -155,15 +230,43 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_options() {
-        let cfg = parse("taskbar = true\ntaskbar_slot = \"center\"").unwrap();
+    fn taskbar_and_monitor_options() {
+        let cfg = parse("taskbar = true\ntaskbar_slot = \"center\"\nmonitor = \"active\"").unwrap();
         assert!(cfg.taskbar);
         assert_eq!(cfg.taskbar_slot, Slot::Center);
+        assert_eq!(cfg.monitor, MonitorChoice::Active);
         assert!(parse(r#"taskbar_slot = "middle""#).is_err());
+        assert!(parse(r#"monitor = "left""#).is_err());
     }
 
     #[test]
     fn bad_anchor_is_an_error() {
         assert!(parse(r#"anchor = "middle""#).is_err());
+    }
+
+    #[test]
+    fn saving_edits_only_that_line() {
+        let text = "# my note\ntheme = \"opaque\"\ntaskbar_slot = \"auto\"\ntaskbar = false\n";
+        let out = set_value(text, "taskbar", "true");
+        assert_eq!(out, "# my note\ntheme = \"opaque\"\ntaskbar_slot = \"auto\"\ntaskbar = true\n");
+        let out = set_value(&out, "theme", &quoted("blur"));
+        assert!(out.contains("theme = \"blur\"") && out.contains("# my note"));
+    }
+
+    #[test]
+    fn saving_a_missing_key_appends_it_and_ignores_comments() {
+        let out = set_value("# theme = \"solid\"\n", "theme", &quoted("clear"));
+        assert_eq!(out, "# theme = \"solid\"\ntheme = \"clear\"\n");
+        assert_eq!(parse(&out).unwrap().theme, ThemeKind::Clear);
+    }
+
+    #[test]
+    fn saved_defaults_round_trip() {
+        let mut text = DEFAULT_TOML.to_string();
+        text = set_value(&text, "anchor", &quoted(Anchor::BottomLeft.as_str()));
+        text = set_value(&text, "theme", &quoted(ThemeKind::Adaptive.as_str()));
+        text = set_value(&text, "monitor", &quoted(MonitorChoice::Active.as_str()));
+        let cfg = parse(&text).unwrap();
+        assert_eq!((cfg.anchor, cfg.theme, cfg.monitor), (Anchor::BottomLeft, ThemeKind::Adaptive, MonitorChoice::Active));
     }
 }

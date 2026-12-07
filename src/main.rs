@@ -2,9 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod autostart;
 mod backdrop;
 mod config;
 mod diag;
+mod fullscreen;
 mod island;
 mod placement;
 mod render;
@@ -12,7 +14,9 @@ mod sources;
 mod taskbar;
 mod text;
 mod theme;
+mod tray;
 mod ui;
+mod watch;
 mod window;
 
 fn main() {

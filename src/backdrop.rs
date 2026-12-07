@@ -114,17 +114,28 @@ impl Backdrop {
                 None,
             )?;
 
-            // Let DWM round the corners smoothly (Windows 11), with no outline.
-            let corners = if dwm_corner_radius(radius) < 8.0 { DWMWCP_ROUNDSMALL } else { DWMWCP_ROUND };
+            let backdrop = Backdrop { hwnd };
+            backdrop.set_corners(radius);
             let none = DWMWA_COLOR_NONE;
-            let set = |attr, value: &u32| {
-                DwmSetWindowAttribute(hwnd, attr, value as *const u32 as *const _, size_of::<u32>() as u32)
-            };
-            if let Err(e) = set(DWMWA_WINDOW_CORNER_PREFERENCE, &corners) {
-                eprintln!("island: rounded blur corners unavailable (Windows 10?): {e}");
-            }
-            let _ = set(DWMWA_BORDER_COLOR, &none);
-            Ok(Backdrop { hwnd })
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const u32 as *const _, size_of::<u32>() as u32);
+            Ok(backdrop)
+        }
+    }
+
+    /// Let DWM round the corners smoothly (Windows 11): small corners for a
+    /// tight `radius` (DIPs), standard ones otherwise.
+    pub fn set_corners(&self, radius: f32) {
+        let corners = if dwm_corner_radius(radius) < 8.0 { DWMWCP_ROUNDSMALL } else { DWMWCP_ROUND };
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corners as *const u32 as *const _,
+                size_of::<u32>() as u32,
+            )
+        };
+        if let Err(e) = result {
+            eprintln!("island: rounded blur corners unavailable (Windows 10?): {e}");
         }
     }
 

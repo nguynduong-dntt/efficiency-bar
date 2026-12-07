@@ -26,7 +26,31 @@ impl Anchor {
         Anchor::BottomRight,
     ];
 
-    /// Next anchor in `ALL`, wrapping around (used by the M1 debug click).
+    /// The config-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Anchor::TopCenter => "top-center",
+            Anchor::TopLeft => "top-left",
+            Anchor::TopRight => "top-right",
+            Anchor::BottomCenter => "bottom-center",
+            Anchor::BottomLeft => "bottom-left",
+            Anchor::BottomRight => "bottom-right",
+        }
+    }
+
+    /// Menu label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Anchor::TopCenter => "Top center",
+            Anchor::TopLeft => "Top left",
+            Anchor::TopRight => "Top right",
+            Anchor::BottomCenter => "Bottom center",
+            Anchor::BottomLeft => "Bottom left",
+            Anchor::BottomRight => "Bottom right",
+        }
+    }
+
+    /// Next anchor in `ALL`, wrapping around (Ctrl+Alt+P).
     pub fn next(self) -> Anchor {
         let i = Self::ALL.iter().position(|a| *a == self).unwrap_or(0);
         Self::ALL[(i + 1) % Self::ALL.len()]

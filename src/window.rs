@@ -10,7 +10,9 @@
 
 use crate::anim::shape::{self, IslandShape, Mode};
 use crate::backdrop::{self, Backdrop};
-use crate::config::Config;
+use crate::config::{self, Config, MonitorChoice};
+use crate::tray::{self, Command, MenuState, Tray};
+use crate::{autostart, diag, fullscreen, watch};
 use crate::island::state::{Action, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
@@ -34,11 +36,12 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{ABM_NEW, ABM_REMOVE, APPBARDATA, SHAppBarMessage, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, Result, w};
+use windows::core::{Error, HSTRING, Result, w};
 
 /// Ctrl+Alt+P: cycle the six screen positions.
 const HOTKEY_ANCHOR: i32 = 2;
@@ -86,6 +89,14 @@ const WM_APP_MEDIA: u32 = WM_APP + 1;
 const WM_APP_VOLUME: u32 = WM_APP + 2;
 /// Posted by the notification worker when a new notification is queued.
 const WM_APP_NOTICE: u32 = WM_APP + 3;
+/// Clicks on the tray icon.
+const WM_APP_TRAY: u32 = WM_APP + 4;
+/// The config file was saved.
+const WM_APP_CONFIG: u32 = WM_APP + 5;
+/// App-bar notifications from the shell (full-screen apps, auto-hide changes).
+const WM_APP_APPBAR: u32 = WM_APP + 6;
+const ABN_STATECHANGE: u32 = 0;
+const ABN_FULLSCREENAPP: u32 = 2;
 /// Debug builds only: show a battery HUD without a battery.
 /// WPARAM = percent, LPARAM bit 0 = charging, bit 1 = low.
 #[cfg(debug_assertions)]
@@ -121,6 +132,8 @@ struct Layout {
     base: (f32, f32),
     /// Docked in the taskbar right now.
     docked: bool,
+    /// The monitor (HMONITOR) the island is on.
+    hmon: isize,
 }
 
 /// A 32-bit top-down DIB selected into a memory DC, reused across frames.
@@ -183,8 +196,9 @@ impl Drop for Surface {
 
 struct App {
     hwnd: HWND,
+    /// Live settings: theme, position, docking, monitor, etc. live here and
+    /// are kept in sync with the config file in both directions.
     config: Config,
-    anchor: Anchor,
     /// Live activities and expanded/collapsed state.
     island: Island,
     /// The view drawn last frame, and the one being faded out (with when).
@@ -211,16 +225,15 @@ struct App {
     /// A frame must be presented even if nothing is moving (e.g. after relayout).
     dirty: bool,
     last_tick: Option<Instant>,
-    theme: ThemeKind,
     palette: Palette,
     wallpaper: Wallpaper,
     /// Acrylic window for the Blur theme (None if it couldn't be created).
     backdrop: Option<Backdrop>,
     backdrop_shown: bool,
-    /// Taskbar mode is on (it may still fall back if no bottom taskbar exists).
-    taskbar_mode: bool,
-    /// WinEvent hooks used while docked (z-order and taskbar movement).
-    hooks: Vec<HWINEVENTHOOK>,
+    /// The notification-area icon (re-added if Explorer restarts).
+    tray: Option<Tray>,
+    /// Out of the way because a full-screen app is in front.
+    hidden: bool,
     /// Polling an auto-hiding taskbar's position.
     dock_polling: bool,
     /// A dock/undock was put off while the island was in use.
@@ -320,12 +333,10 @@ pub fn run(config: Config) -> Result<()> {
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 hwnd,
-                anchor: config.anchor,
-                taskbar_mode: config.taskbar,
-                hooks: Vec::new(),
+                tray: None,
+                hidden: false,
                 dock_polling: false,
                 pending_relayout: false,
-                theme: config.theme,
                 palette,
                 wallpaper: Wallpaper::default(),
                 backdrop,
@@ -356,6 +367,33 @@ pub fn run(config: Config) -> Result<()> {
         refresh_theme();
         frame()?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        // Tray icon and menu.
+        let tray = Tray::add(hwnd, WM_APP_TRAY, system::dark_mode());
+        if tray.is_none() {
+            diag::log("could not add the tray icon; right-click the island for the menu");
+        }
+        with_app(|a| a.tray = tray);
+
+        // Focus changes: follow the active monitor, re-assert our place above
+        // the taskbar, and check for full-screen apps. (Global, so it survives
+        // Explorer restarts.)
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event), 0, 0, flags);
+
+        // Full-screen app notifications, the same ones the taskbar gets.
+        let mut appbar = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uCallbackMessage: WM_APP_APPBAR,
+            ..Default::default()
+        };
+        SHAppBarMessage(ABM_NEW, &mut appbar);
+
+        // Apply edits to the config file as soon as it's saved.
+        if let Some(dir) = config::path().as_deref().and_then(|p| p.parent()) {
+            watch::spawn(dir, hwnd, WM_APP_CONFIG);
+        }
 
         // Now-playing worker; it wakes us with WM_APP_MEDIA when state changes.
         let hwnd_bits = hwnd.0 as isize;
@@ -411,10 +449,25 @@ pub fn run(config: Config) -> Result<()> {
     }
 }
 
-/// Full rect, work area and DPI of the primary monitor (multi-monitor comes in M9).
-fn primary_monitor() -> Result<(Rect, Rect, u32)> {
+/// The monitor the island should be on: the primary one, or the one with the
+/// window you're using (keeping the current one while nothing else is focused).
+fn target_monitor(choice: MonitorChoice, own: HWND, current: Option<isize>) -> HMONITOR {
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if choice == MonitorChoice::Primary {
+            return primary;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == own {
+            return current.map_or(primary, |m| HMONITOR(m as *mut c_void));
+        }
+        MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY)
+    }
+}
+
+/// Full rect, work area and DPI of a monitor.
+fn monitor_info(monitor: HMONITOR) -> Result<(Rect, Rect, u32)> {
+    unsafe {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -434,7 +487,7 @@ fn refresh_theme() {
     let dark = system::dark_mode();
     let accent = system::accent();
     let result = with_app(|a| {
-        let wallpaper = match (a.theme, a.layout) {
+        let wallpaper = match (a.config.theme, a.layout) {
             (ThemeKind::Adaptive, Some(l)) => {
                 // Sample the area right around the resting island.
                 let (w, h) = shape::size_for(Mode::Idle, l.base.0, l.base.1, false);
@@ -453,7 +506,7 @@ fn refresh_theme() {
             wallpaper,
             border: a.config.border,
         };
-        a.palette = theme::resolve(a.theme, &inputs);
+        a.palette = theme::resolve(a.config.theme, &inputs);
         a.dirty = true;
         (a.backdrop, a.palette.backdrop)
     });
@@ -468,12 +521,14 @@ fn refresh_theme() {
 /// Recompute where the canvas sits (after DPI, display, taskbar or anchor
 /// changes) and reallocate the pixel buffers if its size changed.
 fn relayout() -> Result<()> {
-    let (monitor, work, dpi) = primary_monitor()?;
-    let Some((cfg, anchor, taskbar_mode, old, interacting)) = with_app(|a| {
-        (a.config.clone(), a.anchor, a.taskbar_mode, a.layout, a.island.expanded() || a.hovered)
-    }) else {
+    let Some((cfg, old, interacting, own)) =
+        with_app(|a| (a.config.clone(), a.layout, a.island.expanded() || a.hovered, a.hwnd))
+    else {
         return Ok(());
     };
+    let (anchor, taskbar_mode) = (cfg.anchor, cfg.taskbar);
+    let hmon = target_monitor(cfg.monitor, own, old.map(|l| l.hmon));
+    let (monitor, work, dpi) = monitor_info(hmon)?;
     let s = dpi as f32 / 96.0;
 
     // Dock only while the taskbar is fully on screen. An auto-hidden taskbar
@@ -518,7 +573,18 @@ fn relayout() -> Result<()> {
     let surface = if resized { Some(Surface::new(cw, ch)?) } else { None };
 
     with_app(|a| {
-        a.layout = Some(Layout { monitor, dpi, x, y, w: cw, h: ch, anchor, base, docked: dock.is_some() });
+        a.layout = Some(Layout {
+            monitor,
+            dpi,
+            x,
+            y,
+            w: cw,
+            h: ch,
+            anchor,
+            base,
+            docked: dock.is_some(),
+            hmon: hmon.0 as isize,
+        });
         if let Some(s) = surface {
             a.surface = Some(s);
             a.pixmap = Pixmap::new(cw as u32, ch as u32);
@@ -530,11 +596,9 @@ fn relayout() -> Result<()> {
     if let Some(t) = found {
         TASKBAR_HWND.store(t.hwnd.0 as isize, Ordering::Relaxed);
     }
-    // Watch the taskbar whenever taskbar mode is on, docked or not; with
-    // auto-hide also poll, as Windows doesn't reliably report its slide.
-    let watch = found.is_some();
-    sync_hooks(watch);
-    sync_dock_poll(watch && taskbar::auto_hide());
+    // With an auto-hiding taskbar, poll its position: Windows doesn't
+    // reliably report its slide.
+    sync_dock_poll(found.is_some() && taskbar::auto_hide());
     Ok(())
 }
 
@@ -580,41 +644,11 @@ fn flush_pending_relayout() {
     }
 }
 
-/// Install the foreground-change hook while taskbar mode is watching the
-/// taskbar: the taskbar is topmost too and comes to the front when clicked,
-/// so re-assert our place above it (and re-check whether it's shown).
+/// Foreground-window changes (delivered on our thread via the message loop).
 ///
 /// Taskbar *movement* isn't hooked: location-change events fire for every
 /// object in Explorer, the mouse cursor included, which kept the CPU busy.
 /// Size changes arrive as WM_SETTINGCHANGE; auto-hide sliding is polled.
-fn sync_hooks(watch: bool) {
-    let Some(installed) = with_app(|a| !a.hooks.is_empty()) else {
-        return;
-    };
-    match (watch, installed) {
-        (true, false) => {
-            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            let hook = unsafe {
-                SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event), 0, 0, flags)
-            };
-            if !hook.is_invalid() {
-                with_app(|a| a.hooks = vec![hook]);
-            }
-        }
-        (false, true) => unhook_all(),
-        _ => {}
-    }
-}
-
-fn unhook_all() {
-    for hook in with_app(|a| std::mem::take(&mut a.hooks)).unwrap_or_default() {
-        unsafe {
-            let _ = UnhookWinEvent(hook);
-        }
-    }
-}
-
-/// WinEvent callback (delivered on our thread via the message loop).
 unsafe extern "system" fn win_event(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -624,14 +658,157 @@ unsafe extern "system" fn win_event(
     _thread: u32,
     _time: u32,
 ) {
-    if event == EVENT_SYSTEM_FOREGROUND {
-        check_dock();
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    let Some((own, choice, current, docked)) =
+        with_app(|a| (a.hwnd, a.config.monitor, a.layout.map(|l| l.hmon), a.layout.is_some_and(|l| l.docked)))
+    else {
+        return;
+    };
+    // Follow the active window to another monitor.
+    if choice == MonitorChoice::Active && current != Some(target_monitor(choice, own, current).0 as isize) {
+        report(relayout());
+        refresh_theme();
+    }
+    check_dock();
+    update_fullscreen();
+    if docked {
+        // The taskbar is topmost too and comes to the front when clicked:
+        // re-assert our place above it, and once more a moment later.
         reassert_topmost();
-        // The taskbar may raise itself again a moment later; check once more.
-        if let Some(own) = with_app(|a| a.hwnd) {
-            unsafe { SetTimer(Some(own), ZORDER_TIMER, ZORDER_RECHECK_MS, None) };
+        unsafe { SetTimer(Some(own), ZORDER_TIMER, ZORDER_RECHECK_MS, None) };
+    }
+}
+
+/// Hide while a full-screen app is in front on our monitor; come back after.
+fn update_fullscreen() {
+    let Some((own, enabled, hmon, was_hidden, backdrop)) = with_app(|a| {
+        (a.hwnd, a.config.hide_in_fullscreen, a.layout.map(|l| l.hmon), a.hidden, a.backdrop.filter(|_| a.backdrop_shown))
+    }) else {
+        return;
+    };
+    let hide = enabled && hmon.is_some_and(|m| fullscreen::foreground_fullscreen_on(HMONITOR(m as *mut c_void), own));
+    if hide == was_hidden {
+        return;
+    }
+    with_app(|a| {
+        a.hidden = hide;
+        a.dirty = true;
+    });
+    unsafe {
+        let _ = ShowWindow(own, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+    }
+    match (hide, backdrop) {
+        (true, Some(bd)) => bd.hide(),
+        (false, Some(_)) => with_app(|a| a.backdrop_shown = false).unwrap_or_default(), // re-shown next frame
+        _ => {}
+    }
+    if !hide {
+        reassert_topmost();
+    }
+    diag::log(if hide { "full-screen app in front: hiding" } else { "full-screen app gone: showing again" });
+}
+
+/// Run a tray-menu choice (or the equivalent hotkey), saving it to the
+/// config file so it sticks.
+fn run_command(hwnd: HWND, command: Command) {
+    match command {
+        Command::Theme(t) => {
+            with_app(|a| a.config.theme = t);
+            config::save("theme", &config::quoted(t.as_str()));
+            refresh_theme();
+        }
+        Command::Anchor(anchor) => {
+            with_app(|a| a.config.anchor = anchor);
+            config::save("anchor", &config::quoted(anchor.as_str()));
+            report(relayout());
+            refresh_theme();
+        }
+        Command::ToggleTaskbar => {
+            let on = with_app(|a| {
+                a.config.taskbar = !a.config.taskbar;
+                a.config.taskbar
+            })
+            .unwrap_or(false);
+            config::save("taskbar", if on { "true" } else { "false" });
+            report(relayout());
+            refresh_theme();
+        }
+        Command::Monitor(m) => {
+            with_app(|a| a.config.monitor = m);
+            config::save("monitor", &config::quoted(m.as_str()));
+            report(relayout());
+            refresh_theme();
+        }
+        Command::ToggleFullscreenHide => {
+            let on = with_app(|a| {
+                a.config.hide_in_fullscreen = !a.config.hide_in_fullscreen;
+                a.config.hide_in_fullscreen
+            })
+            .unwrap_or(true);
+            config::save("hide_in_fullscreen", if on { "true" } else { "false" });
+            update_fullscreen();
+        }
+        Command::ToggleAutostart => autostart::set(!autostart::enabled()),
+        Command::OpenConfig => {
+            if let Some(path) = config::path() {
+                let path = HSTRING::from(path.as_os_str());
+                unsafe {
+                    ShellExecuteW(None, w!("open"), w!("notepad.exe"), &path, None, SW_SHOWNORMAL);
+                }
+            }
+        }
+        Command::Quit => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+    }
+}
+
+fn open_menu(hwnd: HWND) {
+    let Some(state) = with_app(|a| MenuState {
+        theme: a.config.theme,
+        anchor: a.config.anchor,
+        docked: a.config.taskbar,
+        monitor: a.config.monitor,
+        hide_in_fullscreen: a.config.hide_in_fullscreen,
+        autostart: false,
+    }) else {
+        return;
+    };
+    let state = MenuState { autostart: autostart::enabled(), ..state };
+    if let Some(command) = tray::show_menu(hwnd, &state) {
+        run_command(hwnd, command);
+    }
+}
+
+/// The config file changed on disk: apply it (or keep the current settings
+/// and log why, if it has a mistake).
+fn apply_config_file() {
+    let new = match config::reload() {
+        Ok(c) => c,
+        Err(e) => {
+            diag::log(&format!("{e}; keeping the current settings"));
+            return;
+        }
+    };
+    let Some((old, backdrop)) = with_app(|a| (a.config.clone(), a.backdrop)) else { return };
+    if new == old {
+        return; // our own save, or a no-op edit
+    }
+    with_app(|a| {
+        a.config = new.clone();
+        a.retarget();
+    });
+    if new.corner_radius != old.corner_radius {
+        if let Some(bd) = backdrop {
+            bd.set_corners(new.corner_radius);
         }
     }
+    report(relayout());
+    refresh_theme();
+    update_fullscreen();
+    diag::log("settings reloaded");
 }
 
 /// Put the island back on top of the topmost band (above the taskbar), with
@@ -652,6 +829,11 @@ fn reassert_topmost() {
 /// Advance the springs, draw, and present one frame.
 fn frame() -> Result<()> {
     let job = with_app(|app| {
+        if app.hidden {
+            // Out of the way of a full-screen app: nothing to draw.
+            app.dirty = false;
+            return None;
+        }
         let layout = app.layout?;
         let now = Instant::now();
         let dt = app.last_tick.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32());
@@ -895,10 +1077,35 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             reassert_topmost();
             LRESULT(0)
         }
-        // Explorer restarted: the taskbar is a new window; re-dock to it.
+        // Explorer restarted: the taskbar is a new window; re-dock to it and
+        // put the tray icon back.
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            unhook_all();
             report(relayout());
+            let tray = Tray::add(hwnd, WM_APP_TRAY, system::dark_mode());
+            with_app(|a| a.tray = tray);
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            if event == WM_LBUTTONUP || event == WM_RBUTTONUP {
+                open_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_CONFIG => {
+            apply_config_file();
+            LRESULT(0)
+        }
+        WM_APP_APPBAR => {
+            match wparam.0 as u32 {
+                ABN_FULLSCREENAPP => update_fullscreen(),
+                // Auto-hide was switched on or off.
+                ABN_STATECHANGE => {
+                    report(relayout());
+                    refresh_theme();
+                }
+                _ => {}
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TICK_TIMER => {
@@ -996,40 +1203,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             LRESULT(0)
         }
+        // Hotkeys do the same as the menu, and are saved the same way.
         WM_HOTKEY => {
-            match wparam.0 as i32 {
-                HOTKEY_ANCHOR => {
-                    with_app(|a| {
-                        a.anchor = a.anchor.next();
-                        eprintln!("island: anchor -> {:?}", a.anchor);
-                    });
-                    report(relayout());
-                    refresh_theme();
-                }
-                HOTKEY_TASKBAR => {
-                    with_app(|a| {
-                        a.taskbar_mode = !a.taskbar_mode;
-                        eprintln!("island: taskbar mode {}", if a.taskbar_mode { "on" } else { "off" });
-                    });
-                    report(relayout());
-                    refresh_theme();
-                }
-                HOTKEY_THEME => {
-                    with_app(|a| {
-                        a.theme = a.theme.next();
-                        eprintln!("island: theme -> {:?}", a.theme);
-                    });
-                    refresh_theme();
-                }
-                _ => {}
+            let command = with_app(|a| match wparam.0 as i32 {
+                HOTKEY_ANCHOR => Some(Command::Anchor(a.config.anchor.next())),
+                HOTKEY_THEME => Some(Command::Theme(a.config.theme.next())),
+                HOTKEY_TASKBAR => Some(Command::ToggleTaskbar),
+                _ => None,
+            })
+            .flatten();
+            if let Some(c) = command {
+                run_command(hwnd, c);
             }
             LRESULT(0)
         }
-        // Right-click quits (a tray menu replaces this in M9).
+        // Right-click the island for the same menu as the tray icon.
         WM_RBUTTONUP => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            open_menu(hwnd);
             LRESULT(0)
         }
         // Scaling, resolution, taskbar/work-area, light/dark mode, wallpaper
@@ -1037,12 +1227,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             report(relayout());
             refresh_theme();
+            let dark = system::dark_mode();
+            with_app(|a| {
+                if let Some(t) = a.tray.as_mut() {
+                    t.restyle(WM_APP_TRAY, dark);
+                }
+            });
             LRESULT(0)
         }
         // Clicking must never steal focus from the app you're using.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                let mut appbar = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
+                SHAppBarMessage(ABM_REMOVE, &mut appbar);
+                PostQuitMessage(0);
+            }
+            with_app(|a| a.tray = None); // removes the tray icon
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

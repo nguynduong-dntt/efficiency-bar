@@ -39,24 +39,35 @@ fn rect(r: RECT) -> Rect {
     Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
-/// Find the primary taskbar, if it's docked at the bottom of `monitor`
-/// (always the case on stock Windows 11).
+fn window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(rect(r))
+}
+
+/// Find the taskbar docked at the bottom of `monitor`: the main taskbar, or
+/// a secondary monitor's own taskbar (which has no tray).
 pub fn query(monitor: Rect) -> Option<TaskbarInfo> {
+    let left_aligned = crate::theme::system::taskbar_left_aligned();
     unsafe {
-        let hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        let mut r = RECT::default();
-        GetWindowRect(hwnd, &mut r).ok()?;
-        let tb = rect(r);
-        if !at_bottom(tb, monitor) {
-            return None;
+        if let Ok(main) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if let Some(tb) = window_rect(main).filter(|tb| at_bottom(*tb, monitor)) {
+                let tray_left = FindWindowExW(Some(main), None, w!("TrayNotifyWnd"), None)
+                    .ok()
+                    .and_then(window_rect)
+                    .map(|t| t.left);
+                return Some(TaskbarInfo { hwnd: main, rect: tb, tray_left, left_aligned });
+            }
         }
-        let tray_left = FindWindowExW(Some(hwnd), None, w!("TrayNotifyWnd"), None).ok().and_then(|tray| {
-            let mut t = RECT::default();
-            GetWindowRect(tray, &mut t).ok()?;
-            Some(t.left)
-        });
-        Some(TaskbarInfo { hwnd, rect: tb, tray_left, left_aligned: crate::theme::system::taskbar_left_aligned() })
+        let mut after: Option<HWND> = None;
+        while let Ok(secondary) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
+            if let Some(tb) = window_rect(secondary).filter(|tb| at_bottom(*tb, monitor)) {
+                return Some(TaskbarInfo { hwnd: secondary, rect: tb, tray_left: None, left_aligned });
+            }
+            after = Some(secondary);
+        }
     }
+    None
 }
 
 /// Whether "Automatically hide the taskbar" is on.
@@ -71,11 +82,12 @@ pub fn fully_shown(tb: Rect, monitor: Rect) -> bool {
     tb.bottom <= monitor.bottom && tb.top >= monitor.top
 }
 
-/// A horizontal bar in the bottom half of the monitor (including when it's
+/// A horizontal bar across `monitor`, in its bottom half (including when it's
 /// auto-hidden and mostly below the screen).
 fn at_bottom(tb: Rect, monitor: Rect) -> bool {
     let (w, h) = (tb.right - tb.left, tb.bottom - tb.top);
-    w > h && tb.top > (monitor.top + monitor.bottom) / 2
+    let on_monitor = tb.left >= monitor.left - 1 && tb.right <= monitor.right + 1;
+    w > h && on_monitor && tb.top > (monitor.top + monitor.bottom) / 2
 }
 
 /// Where to put a `cw`×`ch` canvas whose island rests at `island_h` pixels
@@ -152,6 +164,16 @@ mod tests {
         // Hidden (2 px peeking) and mid-slide both count as not shown.
         assert!(!fully_shown(Rect { top: 2158, bottom: 2254, ..TB }, MONITOR));
         assert!(!fully_shown(Rect { top: 2100, bottom: 2196, ..TB }, MONITOR));
+    }
+
+    #[test]
+    fn taskbar_must_be_on_this_monitor() {
+        // A second 1920-wide monitor to the right of this one.
+        let right = Rect { left: 3840, top: 0, right: 5760, bottom: 1080 };
+        let its_taskbar = Rect { left: 3840, top: 1032, right: 5760, bottom: 1080 };
+        assert!(at_bottom(its_taskbar, right));
+        assert!(!at_bottom(its_taskbar, MONITOR));
+        assert!(!at_bottom(TB, right));
     }
 
     #[test]

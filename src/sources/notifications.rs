@@ -6,8 +6,9 @@
 //! package (see `packaging/README.md`). Unpackaged, this source quietly stays
 //! off and everything else works as usual.
 //!
-//! The listener's change event isn't available to desktop apps, so a worker
-//! thread polls once a second and forwards notifications it hasn't seen.
+//! A worker thread waits for the listener's change event (falling back to
+//! checking once a second if Windows refuses it) and forwards notifications
+//! it hasn't seen yet.
 
 use super::media::{Art, decode_stream};
 use std::collections::HashSet;
@@ -15,7 +16,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use tiny_skia::{IntSize, Pixmap};
-use windows::Foundation::Size;
+use windows::Foundation::{Size, TypedEventHandler};
+use windows::UI::Notifications::UserNotificationChangedEventArgs;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP,
@@ -87,12 +89,32 @@ fn worker(out: &Sender<Notice>, notify: &dyn Fn()) -> windows_core::Result<()> {
         );
         return Ok(());
     }
-    crate::diag::log("listening for notifications");
+    // Best: Windows tells us when the notification list changes, so we only
+    // look then. If the event is refused, check once a second instead.
+    let (changed_tx, changed_rx) = mpsc::channel::<()>();
+    let handler = TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(move |_, _| {
+        let _ = changed_tx.send(());
+        Ok(())
+    });
+    let event_driven = listener.NotificationChanged(&handler).is_ok();
+    crate::diag::log(if event_driven {
+        "listening for notifications (event-driven)"
+    } else {
+        "listening for notifications (checking once a second)"
+    });
 
     // Don't replay what's already in the notification center at startup.
     let mut seen: HashSet<u32> = current(&listener)?.iter().filter_map(|n| n.Id().ok()).collect();
     loop {
-        std::thread::sleep(POLL);
+        if event_driven {
+            if changed_rx.recv().is_err() {
+                return Ok(());
+            }
+            // Several changes often arrive together; take them in one pass.
+            while changed_rx.try_recv().is_ok() {}
+        } else {
+            std::thread::sleep(POLL);
+        }
         let list = current(&listener)?;
         let mut now_present = HashSet::with_capacity(list.len());
         for n in &list {

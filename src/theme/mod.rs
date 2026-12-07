@@ -28,6 +28,28 @@ impl ThemeKind {
     pub const ALL: [ThemeKind; 5] =
         [ThemeKind::Opaque, ThemeKind::Blur, ThemeKind::Clear, ThemeKind::Solid, ThemeKind::Adaptive];
 
+    /// The config-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeKind::Opaque => "opaque",
+            ThemeKind::Blur => "blur",
+            ThemeKind::Clear => "clear",
+            ThemeKind::Solid => "solid",
+            ThemeKind::Adaptive => "adaptive",
+        }
+    }
+
+    /// Menu label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeKind::Opaque => "Opaque",
+            ThemeKind::Blur => "Blur",
+            ThemeKind::Clear => "Clear",
+            ThemeKind::Solid => "Solid color",
+            ThemeKind::Adaptive => "Adaptive (wallpaper)",
+        }
+    }
+
     pub fn next(self) -> ThemeKind {
         let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
         Self::ALL[(i + 1) % Self::ALL.len()]
