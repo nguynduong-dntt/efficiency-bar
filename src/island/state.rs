@@ -2,8 +2,9 @@
 //! compact view, whether it's expanded, and what view to draw.
 //! Pure and clock-free (every call takes `now`).
 //!
-//! Compact priority: "Time's up" > music playing (with a running timer shown
-//! alongside) > timer > music paused within the last 30 s > nothing.
+//! Compact priority: "Time's up" > a volume/battery HUD (for a moment) >
+//! music playing (with a running timer shown alongside) > timer > music
+//! paused within the last 30 s > nothing.
 
 use crate::anim::shape::Mode;
 use crate::sources::media::{Art, MediaCommand, MediaInfo};
@@ -14,6 +15,15 @@ use std::time::{Duration, Instant};
 pub const ALERT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long paused music stays on the compact island.
 pub const PAUSED_LINGER: Duration = Duration::from_secs(30);
+/// How long a volume or battery HUD stays after the last change.
+pub const HUD_TIME: Duration = Duration::from_millis(1600);
+
+/// A brief heads-up display.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hud {
+    Volume { level: f32, muted: bool },
+    Battery { percent: u8, charging: bool, low: bool },
+}
 
 /// Something the user asked for, by clicking the island or one of its buttons.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +82,7 @@ pub enum View {
     /// A countdown just finished.
     Done { compact: bool },
     Media(MediaView),
+    Hud(Hud),
 }
 
 impl View {
@@ -92,6 +103,8 @@ impl View {
                     && a.title == b.title
                     && a.art == b.art
             }
+            // Level changes update in place; volume ↔ battery crossfades.
+            (View::Hud(a), View::Hud(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
             _ => false,
         }
     }
@@ -118,6 +131,8 @@ pub struct Island {
     paused_since: Option<Instant>,
     focus: Focus,
     epoch: Instant,
+    /// The current HUD and when it disappears.
+    hud: Option<(Hud, Instant)>,
 }
 
 impl Island {
@@ -130,6 +145,19 @@ impl Island {
             paused_since: None,
             focus: Focus::Media,
             epoch: now,
+            hud: None,
+        }
+    }
+
+    fn hud_at(&self, now: Instant) -> Option<Hud> {
+        self.hud.filter(|(_, until)| now < *until).map(|(hud, _)| hud)
+    }
+
+    /// Flash a HUD (or refresh the one showing). Ignored while expanded:
+    /// you're already looking at the island and it shouldn't jump.
+    pub fn show_hud(&mut self, hud: Hud, now: Instant) {
+        if !self.expanded {
+            self.hud = Some((hud, now + HUD_TIME));
         }
     }
 
@@ -147,7 +175,11 @@ impl Island {
     pub fn mode(&self, now: Instant) -> Mode {
         if self.expanded {
             Mode::Expanded
-        } else if self.alert_since.is_some() || self.timer.is_some() || self.music_live(now) {
+        } else if self.alert_since.is_some()
+            || self.hud_at(now).is_some()
+            || self.timer.is_some()
+            || self.music_live(now)
+        {
             Mode::Compact
         } else {
             Mode::Idle
@@ -199,6 +231,9 @@ impl Island {
         if self.alert_since.is_some() {
             return View::Done { compact: !self.expanded };
         }
+        if let (false, Some(hud)) = (self.expanded, self.hud_at(now)) {
+            return View::Hud(hud);
+        }
         if self.expanded {
             return match (&self.media, &self.timer, self.focus) {
                 (Some(m), _, Focus::Media) => self.media_view(m, false, now),
@@ -218,6 +253,8 @@ impl Island {
     pub fn handle(&mut self, action: Action, now: Instant) -> Option<MediaCommand> {
         match action {
             Action::Expand => {
+                // A HUD gives way to the island underneath.
+                self.hud = None;
                 // Open on whatever the compact island was showing.
                 self.focus = match self.view(now) {
                     View::Timer { .. } => Focus::Timer,
@@ -287,7 +324,7 @@ impl Island {
 
     /// Whether anything changes over time (so the clock must keep ticking).
     pub fn needs_tick(&self, now: Instant) -> bool {
-        self.timer.is_some() || self.alert_since.is_some() || self.music_live(now)
+        self.timer.is_some() || self.alert_since.is_some() || self.music_live(now) || self.hud_at(now).is_some()
     }
 
     /// Whether something is animating continuously (waveform, progress bar),
@@ -297,6 +334,9 @@ impl Island {
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<Event> {
+        if self.hud.is_some_and(|(_, until)| now >= until) {
+            self.hud = None;
+        }
         if self.timer.as_ref().is_some_and(|t| t.finished(now)) {
             self.timer = None;
             self.alert_since = Some(now);
@@ -494,6 +534,61 @@ mod tests {
         assert_eq!(i.handle(Action::MediaToggle, t0), Some(MediaCommand::TogglePlayPause));
         // Optimistically paused right away.
         assert!(matches!(i.view(t0), View::Media(ref m) if !m.playing));
+    }
+
+    const VOL: Hud = Hud::Volume { level: 0.4, muted: false };
+
+    #[test]
+    fn hud_flashes_then_returns_to_idle() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.show_hud(VOL, t0);
+        assert_eq!((i.mode(t0), i.view(t0)), (Mode::Compact, View::Hud(VOL)));
+        assert!(i.needs_tick(t0));
+        let later = t0 + HUD_TIME;
+        i.tick(later);
+        assert_eq!((i.mode(later), i.view(later)), (Mode::Idle, View::Empty));
+    }
+
+    #[test]
+    fn repeated_changes_keep_the_hud_up() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.show_hud(VOL, t0);
+        let louder = Hud::Volume { level: 0.5, muted: false };
+        i.show_hud(louder, t0 + secs(1));
+        assert_eq!(i.view(t0 + Duration::from_millis(2000)), View::Hud(louder));
+    }
+
+    #[test]
+    fn hud_covers_music_then_music_returns() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_media(Some(song(true)), t0);
+        i.show_hud(VOL, t0);
+        assert_eq!(i.view(t0), View::Hud(VOL));
+        assert!(is_media(&i.view(t0 + HUD_TIME), true));
+    }
+
+    #[test]
+    fn hud_never_interrupts_the_expanded_island() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.handle(Action::Expand, t0);
+        i.show_hud(VOL, t0);
+        assert_eq!(i.view(t0), View::Picker { media: false });
+        // And clicking a HUD opens the island underneath.
+        let mut j = Island::new(t0);
+        j.show_hud(VOL, t0);
+        j.handle(Action::Expand, t0);
+        assert_eq!(j.view(t0), View::Picker { media: false });
+    }
+
+    #[test]
+    fn hud_kinds() {
+        let battery = Hud::Battery { percent: 80, charging: true, low: false };
+        assert!(View::Hud(VOL).same_kind(&View::Hud(Hud::Volume { level: 0.9, muted: true })));
+        assert!(!View::Hud(VOL).same_kind(&View::Hud(battery)));
     }
 
     #[test]

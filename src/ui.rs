@@ -2,7 +2,7 @@
 //! DIPs (0,0 = the island's top-left). Drawing and click hit-testing both use
 //! the same element list, so what you see is exactly what you can click.
 
-use crate::island::state::{Action, MediaView, View};
+use crate::island::state::{Action, Hud, MediaView, View};
 use crate::sources::media::Art;
 use crate::theme::Palette;
 use crate::theme::color::{BLACK, Rgba};
@@ -10,6 +10,11 @@ use crate::theme::color::{BLACK, Rgba};
 /// Timer orange, as on iOS; a darker shade for light surfaces.
 const ORANGE: Rgba = Rgba::rgb(255, 159, 10);
 const DEEP_ORANGE: Rgba = Rgba::rgb(196, 86, 0);
+/// Battery charging green and low-battery red, bright and deep variants.
+const GREEN: Rgba = Rgba::rgb(48, 209, 88);
+const DEEP_GREEN: Rgba = Rgba::rgb(16, 124, 16);
+const RED: Rgba = Rgba::rgb(255, 69, 58);
+const DEEP_RED: Rgba = Rgba::rgb(196, 43, 28);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct R {
@@ -32,6 +37,11 @@ pub enum Glyph {
     Close,
     Previous,
     Next,
+    /// A speaker with 0–2 sound waves.
+    Speaker { waves: u8 },
+    SpeakerMuted,
+    /// A battery outline filled to `percent`.
+    Battery { percent: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +65,8 @@ pub enum El {
     Bars { x: f32, cy: f32, h: f32, t: f32, playing: bool, color: Rgba },
     /// A horizontal progress bar.
     Progress { rect: R, frac: f32, color: Rgba, track: Rgba },
+    /// A standalone icon; `s` is its half-size.
+    Icon { cx: f32, cy: f32, s: f32, glyph: Glyph, color: Rgba },
 }
 
 /// Width of the `Bars` element.
@@ -186,6 +198,51 @@ pub fn layout(view: &View, w: f32, h: f32, p: &Palette) -> Vec<El> {
 
         View::Media(m) if m.compact => media_compact(m, &c, w, h),
         View::Media(m) => media_card(m, &c, w, h),
+        View::Hud(hud) => hud_layout(hud, &c, w, h),
+    }
+}
+
+/// Volume: speaker, level bar, number. Battery: icon, status, percentage.
+fn hud_layout(hud: &Hud, c: &Colors, w: f32, h: f32) -> Vec<El> {
+    let cy = h / 2.0;
+    match *hud {
+        Hud::Volume { level, muted } => {
+            let glyph = match (muted, level) {
+                (true, _) | (_, 0.0) => Glyph::SpeakerMuted,
+                (_, l) if l < 0.5 => Glyph::Speaker { waves: 1 },
+                _ => Glyph::Speaker { waves: 2 },
+            };
+            let color = if muted { c.dim } else { c.fg };
+            let (left, right) = (44.0, w - 56.0);
+            vec![
+                El::Icon { cx: 24.0, cy, s: 8.0, glyph, color },
+                El::Progress {
+                    rect: R { x: left, y: cy - 2.5, w: right - left, h: 5.0 },
+                    frac: if muted { 0.0 } else { level },
+                    color,
+                    track: c.fg.with_alpha(40),
+                },
+                text(
+                    w - 14.0,
+                    cy,
+                    14.0,
+                    600,
+                    &if muted { "Mute".to_string() } else { format!("{}", (level * 100.0).round()) },
+                    color,
+                    Align::Right,
+                ),
+            ]
+        }
+        Hud::Battery { percent, charging, low } => {
+            let (green, red) = if c.light_surface { (DEEP_GREEN, DEEP_RED) } else { (GREEN, RED) };
+            let color = if charging { green } else if low { red } else { c.fg };
+            let status = if charging { "Charging" } else if low { "Low battery" } else { "On battery" };
+            vec![
+                El::Icon { cx: 26.0, cy, s: 9.0, glyph: Glyph::Battery { percent }, color },
+                text(46.0, cy, 14.0, 600, status, c.fg, Align::Left),
+                text(w - 14.0, cy, 14.0, 600, &format!("{percent}%"), color, Align::Right),
+            ]
+        }
     }
 }
 
@@ -424,6 +481,39 @@ mod tests {
         assert!((now.x + now.w - (stop.x + stop.w)).abs() < 1e-3);
         // Bottom-aligned with "+1 min".
         assert_eq!(now.y, find(Action::AddMinute).y);
+    }
+
+    fn texts(els: &[El]) -> Vec<String> {
+        els.iter()
+            .filter_map(|e| match e {
+                El::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn volume_hud_shows_level() {
+        let els = layout(&View::Hud(Hud::Volume { level: 0.45, muted: false }), 320.0, 36.0, &palette());
+        assert!(buttons(&els).is_empty());
+        assert_eq!(texts(&els), vec!["45"]);
+        assert!(els.iter().any(|e| matches!(e, El::Progress { frac, .. } if (*frac - 0.45).abs() < 1e-6)));
+        assert!(els.iter().any(|e| matches!(e, El::Icon { glyph: Glyph::Speaker { waves: 1 }, .. })));
+    }
+
+    #[test]
+    fn muted_volume_hud() {
+        let els = layout(&View::Hud(Hud::Volume { level: 0.8, muted: true }), 320.0, 36.0, &palette());
+        assert_eq!(texts(&els), vec!["Mute"]);
+        assert!(els.iter().any(|e| matches!(e, El::Icon { glyph: Glyph::SpeakerMuted, .. })));
+        assert!(els.iter().any(|e| matches!(e, El::Progress { frac, .. } if *frac == 0.0)));
+    }
+
+    #[test]
+    fn battery_hud_states() {
+        let hud = |charging, low| View::Hud(Hud::Battery { percent: 15, charging, low });
+        assert_eq!(texts(&layout(&hud(true, false), 320.0, 36.0, &palette())), vec!["Charging", "15%"]);
+        assert_eq!(texts(&layout(&hud(false, true), 320.0, 36.0, &palette())), vec!["Low battery", "15%"]);
     }
 
     #[test]

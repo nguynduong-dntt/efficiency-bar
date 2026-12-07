@@ -200,8 +200,34 @@ pub fn draw_content(
                     text.draw(pm, mask, s, px, py, 0.5, 13.0 * scale, 600, fade(*fg));
                 }
             }
+            El::Icon { cx, cy, s, glyph, color } => draw_glyph(pm, mask, *glyph, *cx, *cy, *s, fade(*color), to_px),
         }
     }
+}
+
+/// An open arc between two angles (radians, 0 = 3 o'clock, clockwise).
+fn arc_span(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Option<Path> {
+    let steps = 24;
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let a = from + (to - from) * i as f32 / steps as f32;
+        let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+        if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+    }
+    pb.finish()
+}
+
+/// The speaker cone shared by the speaker glyphs (occupies the left half).
+fn speaker_cone(cx: f32, cy: f32, s: f32) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - s, cy - s * 0.3);
+    pb.line_to(cx - s * 0.55, cy - s * 0.3);
+    pb.line_to(cx - s * 0.05, cy - s * 0.8);
+    pb.line_to(cx - s * 0.05, cy + s * 0.8);
+    pb.line_to(cx - s * 0.55, cy + s * 0.3);
+    pb.line_to(cx - s, cy + s * 0.3);
+    pb.close();
+    pb.finish()
 }
 
 /// Glyph half-size as a fraction of its button's height: the icon spans
@@ -283,6 +309,52 @@ fn draw_glyph(pm: &mut Pixmap, mask: Option<&Mask>, g: Glyph, cx: f32, cy: f32, 
             if let Some(path) = pb.finish() {
                 let stroke = Stroke { width: 2.0, line_cap: LineCap::Round, ..Stroke::default() };
                 pm.stroke_path(&path, &paint, &stroke, t, mask);
+            }
+        }
+        Glyph::Speaker { waves } => {
+            if let Some(cone) = speaker_cone(cx, cy, s) {
+                pm.fill_path(&cone, &paint, FillRule::Winding, t, mask);
+            }
+            let stroke = Stroke { width: s * 0.16, line_cap: LineCap::Round, ..Stroke::default() };
+            let spread = 50f32.to_radians();
+            for radius in [s * 0.45, s * 0.85].into_iter().take(waves as usize) {
+                if let Some(wave) = arc_span(cx - s * 0.05, cy, radius, -spread, spread) {
+                    pm.stroke_path(&wave, &paint, &stroke, t, mask);
+                }
+            }
+        }
+        Glyph::SpeakerMuted => {
+            if let Some(cone) = speaker_cone(cx, cy, s) {
+                pm.fill_path(&cone, &paint, FillRule::Winding, t, mask);
+            }
+            let (x, k) = (cx + s * 0.55, s * 0.3);
+            let mut pb = PathBuilder::new();
+            pb.move_to(x - k, cy - k);
+            pb.line_to(x + k, cy + k);
+            pb.move_to(x + k, cy - k);
+            pb.line_to(x - k, cy + k);
+            if let Some(path) = pb.finish() {
+                let stroke = Stroke { width: s * 0.16, line_cap: LineCap::Round, ..Stroke::default() };
+                pm.stroke_path(&path, &paint, &stroke, t, mask);
+            }
+        }
+        Glyph::Battery { percent } => {
+            // Outline, terminal nub, and a fill proportional to the charge.
+            let (left, right) = (cx - s, cx + s * 0.8);
+            let (top, h) = (cy - s * 0.55, s * 1.1);
+            let line = s * 0.14;
+            if let Some(body) = rounded_rect(left, top, right - left, h, s * 0.25) {
+                let stroke = Stroke { width: line, ..Stroke::default() };
+                pm.stroke_path(&body, &paint, &stroke, t, mask);
+            }
+            if let Some(nub) = rounded_rect(right + line, cy - s * 0.22, s * 0.15, s * 0.44, s * 0.06) {
+                pm.fill_path(&nub, &paint, FillRule::Winding, t, mask);
+            }
+            let inset = s * 0.22;
+            let full = right - left - 2.0 * inset;
+            let level = (full * (percent.min(100) as f32 / 100.0)).max(s * 0.12);
+            if let Some(fill) = rounded_rect(left + inset, top + inset, level, h - 2.0 * inset, s * 0.08) {
+                pm.fill_path(&fill, &paint, FillRule::Winding, t, mask);
             }
         }
     }

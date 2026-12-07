@@ -2,4 +2,6 @@
 //! notifications join the timer in later milestones.
 
 pub mod media;
+pub mod power;
 pub mod timer;
+pub mod volume;

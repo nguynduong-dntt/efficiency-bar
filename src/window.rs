@@ -11,10 +11,12 @@
 use crate::anim::shape::{self, IslandShape, Mode};
 use crate::backdrop::{self, Backdrop};
 use crate::config::Config;
-use crate::island::state::{Action, Event, Island, View};
+use crate::island::state::{Action, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
 use crate::sources::media::{self, MediaHandle, MediaInfo};
+use crate::sources::power::{self, PowerState};
+use crate::sources::volume;
 use crate::text::TextRenderer;
 use crate::theme::adaptive::Wallpaper;
 use crate::theme::{self, Palette, ThemeKind, system};
@@ -56,6 +58,14 @@ const ANIMATE_MS: u32 = 33;
 
 /// Posted by the media worker when new now-playing state is queued.
 const WM_APP_MEDIA: u32 = WM_APP + 1;
+/// Posted by the Core Audio callback on every master volume/mute change.
+const WM_APP_VOLUME: u32 = WM_APP + 2;
+/// Debug builds only: show a battery HUD without a battery.
+/// WPARAM = percent, LPARAM bit 0 = charging, bit 1 = low.
+#[cfg(debug_assertions)]
+const WM_APP_DEBUG_BATTERY: u32 = WM_APP + 9;
+
+const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 
 /// Content crossfade when the view changes, in seconds: the old content fades
 /// out quickly while the shape starts moving, the new content fades in as the
@@ -153,6 +163,8 @@ struct App {
     media_rx: Option<Receiver<Option<MediaInfo>>>,
     /// Current tick interval (0 = stopped), to avoid re-arming needlessly.
     tick_ms: u32,
+    /// Last known battery/charger state, to detect changes.
+    power: Option<PowerState>,
     hovered: bool,
     shape: IslandShape,
     layout: Option<Layout>,
@@ -270,6 +282,7 @@ pub fn run(config: Config) -> Result<()> {
                 media: None,
                 media_rx: None,
                 tick_ms: 0,
+                power: PowerState::read(),
                 hovered: false,
                 shape,
                 layout: None,
@@ -294,6 +307,8 @@ pub fn run(config: Config) -> Result<()> {
             a.media = Some(handle);
             a.media_rx = Some(rx);
         });
+        // Volume changes arrive as WM_APP_VOLUME.
+        volume::spawn(hwnd, WM_APP_VOLUME);
 
         for (id, key, name) in [
             (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P"),
@@ -577,6 +592,15 @@ fn sync_tick(hwnd: HWND) {
     }
 }
 
+fn show_hud(hwnd: HWND, hud: Hud) {
+    with_app(|a| {
+        a.island.show_hud(hud, Instant::now());
+        a.retarget();
+        a.dirty = true;
+    });
+    sync_tick(hwnd);
+}
+
 fn apply(hwnd: HWND, action: Action) {
     cancel_collapse(hwnd);
     with_app(|a| {
@@ -662,6 +686,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
             });
             sync_tick(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_VOLUME => {
+            let (level, muted) = volume::decode(wparam, lparam);
+            show_hud(hwnd, Hud::Volume { level, muted });
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wparam.0 == PBT_APMPOWERSTATUSCHANGE => {
+            let event = with_app(|a| {
+                let new = PowerState::read()?;
+                let old = a.power.replace(new)?;
+                power::battery_event(old, new)
+            })
+            .flatten();
+            if let Some(e) = event {
+                show_hud(hwnd, Hud::Battery { percent: e.percent, charging: e.charging, low: e.low });
+            }
+            LRESULT(1)
+        }
+        #[cfg(debug_assertions)]
+        WM_APP_DEBUG_BATTERY => {
+            let percent = wparam.0.min(100) as u8;
+            show_hud(hwnd, Hud::Battery { percent, charging: lparam.0 & 1 != 0, low: lparam.0 & 2 != 0 });
             LRESULT(0)
         }
         // Click a button to run its action; click anywhere else to expand/collapse.
