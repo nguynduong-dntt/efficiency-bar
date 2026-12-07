@@ -8,6 +8,7 @@ mod island;
 mod placement;
 mod render;
 mod sources;
+mod taskbar;
 mod text;
 mod theme;
 mod ui;
@@ -20,7 +21,7 @@ fn main() {
     }
     eprintln!(
         "island: click to expand (start a timer from there), right-click to quit\n\
-         island: Ctrl+Alt+P cycles positions, Ctrl+Alt+T cycles themes"
+         island: Ctrl+Alt+P cycles positions, Ctrl+Alt+T cycles themes, Ctrl+Alt+B docks in the taskbar"
     );
 
     if let Err(e) = window::run(config) {

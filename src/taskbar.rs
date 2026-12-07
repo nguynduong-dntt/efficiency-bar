@@ -1,0 +1,164 @@
+//! Taskbar mode: dock the island inside the Windows taskbar.
+//!
+//! The compact island sits in an empty part of the taskbar (by default just
+//! left of the system tray, or centered when the taskbar icons are
+//! left-aligned) and expands upward out of it. With an auto-hiding taskbar,
+//! the island docks only while the taskbar is fully shown; while it's hidden
+//! the island returns to its normal `anchor` position.
+
+use crate::placement::{Anchor, Rect};
+use serde::Deserialize;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect};
+use windows::core::w;
+
+/// Where along the taskbar the island docks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Slot {
+    /// Right (next to the tray) for centered icons; center for left-aligned icons.
+    #[default]
+    Auto,
+    Left,
+    Center,
+    Right,
+}
+
+/// The primary taskbar, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarInfo {
+    pub hwnd: HWND,
+    pub rect: Rect,
+    /// Left edge of the notification area (clock, tray icons), if found.
+    pub tray_left: Option<i32>,
+    pub left_aligned: bool,
+}
+
+fn rect(r: RECT) -> Rect {
+    Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+/// Find the primary taskbar, if it's docked at the bottom of `monitor`
+/// (always the case on stock Windows 11).
+pub fn query(monitor: Rect) -> Option<TaskbarInfo> {
+    unsafe {
+        let hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        let tb = rect(r);
+        if !at_bottom(tb, monitor) {
+            return None;
+        }
+        let tray_left = FindWindowExW(Some(hwnd), None, w!("TrayNotifyWnd"), None).ok().and_then(|tray| {
+            let mut t = RECT::default();
+            GetWindowRect(tray, &mut t).ok()?;
+            Some(t.left)
+        });
+        Some(TaskbarInfo { hwnd, rect: tb, tray_left, left_aligned: crate::theme::system::taskbar_left_aligned() })
+    }
+}
+
+/// Whether "Automatically hide the taskbar" is on.
+pub fn auto_hide() -> bool {
+    let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) };
+    state & ABS_AUTOHIDE as usize != 0
+}
+
+/// The taskbar is entirely on screen (not hidden, not mid-slide).
+pub fn fully_shown(tb: Rect, monitor: Rect) -> bool {
+    tb.bottom <= monitor.bottom && tb.top >= monitor.top
+}
+
+/// A horizontal bar in the bottom half of the monitor (including when it's
+/// auto-hidden and mostly below the screen).
+fn at_bottom(tb: Rect, monitor: Rect) -> bool {
+    let (w, h) = (tb.right - tb.left, tb.bottom - tb.top);
+    w > h && tb.top > (monitor.top + monitor.bottom) / 2
+}
+
+/// Where to put a `cw`×`ch` canvas whose island rests at `island_h` pixels
+/// tall inside the taskbar `tb`: returns the canvas's top-left and the
+/// anchor that makes the island grow upward (and inward) from its slot.
+#[allow(clippy::too_many_arguments)]
+pub fn place(
+    slot: Slot,
+    tb: Rect,
+    tray_left: Option<i32>,
+    left_aligned: bool,
+    cw: i32,
+    ch: i32,
+    island_h: i32,
+    gap: i32,
+) -> (i32, i32, Anchor) {
+    // Center the resting island vertically in the taskbar band.
+    let inset = ((tb.bottom - tb.top - island_h) / 2).max(0);
+    let y = tb.bottom - inset - ch;
+    let slot = match slot {
+        Slot::Auto if left_aligned => Slot::Center,
+        Slot::Auto => Slot::Right,
+        s => s,
+    };
+    match slot {
+        Slot::Left => (tb.left + gap, y, Anchor::BottomLeft),
+        Slot::Center => (tb.left + (tb.right - tb.left - cw) / 2, y, Anchor::BottomCenter),
+        _ => (tray_left.unwrap_or(tb.right) - gap - cw, y, Anchor::BottomRight),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // This PC: 3840×2160 at 200%, 96 px taskbar, tray from x = 3276.
+    const MONITOR: Rect = Rect { left: 0, top: 0, right: 3840, bottom: 2160 };
+    const TB: Rect = Rect { left: 0, top: 2064, right: 3840, bottom: 2160 };
+
+    #[test]
+    fn auto_docks_left_of_the_tray_for_centered_icons() {
+        let (x, y, anchor) = place(Slot::Auto, TB, Some(3276), false, 900, 400, 80, 16);
+        assert_eq!(anchor, Anchor::BottomRight);
+        assert_eq!(x + 900, 3276 - 16);
+        // Island (80 px) centered in the 96 px band: 8 px from the bottom.
+        assert_eq!(y + 400, 2160 - 8);
+    }
+
+    #[test]
+    fn auto_centers_for_left_aligned_icons() {
+        let (x, _, anchor) = place(Slot::Auto, TB, Some(3276), true, 900, 400, 80, 16);
+        assert_eq!((x, anchor), ((3840 - 900) / 2, Anchor::BottomCenter));
+    }
+
+    #[test]
+    fn explicit_slots() {
+        assert_eq!(place(Slot::Left, TB, None, false, 900, 400, 80, 16).0, 16);
+        assert_eq!(place(Slot::Right, TB, None, false, 900, 400, 80, 16).0, 3840 - 16 - 900);
+    }
+
+    #[test]
+    fn follows_an_auto_hidden_taskbar_off_screen() {
+        // Hidden: only 2 px peek above the screen edge.
+        let hidden = Rect { left: 0, top: 2158, right: 3840, bottom: 2254 };
+        assert!(at_bottom(hidden, MONITOR));
+        let (_, y, _) = place(Slot::Auto, hidden, Some(3276), false, 900, 400, 80, 16);
+        // The resting island's top edge is below the screen.
+        assert!(y + 400 - 80 >= 2160);
+    }
+
+    #[test]
+    fn docks_only_while_fully_shown() {
+        assert!(fully_shown(TB, MONITOR));
+        // Hidden (2 px peeking) and mid-slide both count as not shown.
+        assert!(!fully_shown(Rect { top: 2158, bottom: 2254, ..TB }, MONITOR));
+        assert!(!fully_shown(Rect { top: 2100, bottom: 2196, ..TB }, MONITOR));
+    }
+
+    #[test]
+    fn only_bottom_taskbars() {
+        assert!(at_bottom(TB, MONITOR));
+        let top = Rect { left: 0, top: 0, right: 3840, bottom: 96 };
+        let side = Rect { left: 0, top: 0, right: 96, bottom: 2160 };
+        assert!(!at_bottom(top, MONITOR) && !at_bottom(side, MONITOR));
+    }
+}

@@ -170,6 +170,14 @@ impl Backdrop {
         }
     }
 
+    /// Keep the backdrop directly below `above` without moving it.
+    pub fn restack(&self, above: HWND) {
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            let _ = SetWindowPos(self.hwnd, Some(above), 0, 0, 0, 0, flags);
+        }
+    }
+
     pub fn hide(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);

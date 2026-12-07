@@ -1,6 +1,7 @@
 //! User configuration, stored at `%APPDATA%\island\config.toml`.
 
 use crate::placement::Anchor;
+use crate::taskbar::Slot;
 use crate::theme::ThemeKind;
 use crate::theme::color::Rgba;
 use serde::Deserialize;
@@ -34,6 +35,14 @@ theme = "opaque"
 
 # Fill for the "solid" theme: #RRGGBB, or #RRGGBBAA for transparency.
 color = "#2B5797"
+
+# Dock the island inside the taskbar instead of at `anchor`
+# (toggle any time with Ctrl+Alt+B). It expands upward out of the taskbar.
+taskbar = false
+
+# Where in the taskbar: auto | left | center | right
+# (auto = next to the tray, or centered if your taskbar icons are left-aligned)
+taskbar_slot = "auto"
 "##;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -47,6 +56,8 @@ pub struct Config {
     pub border: bool,
     pub theme: ThemeKind,
     pub color: Rgba,
+    pub taskbar: bool,
+    pub taskbar_slot: Slot,
 }
 
 impl Default for Config {
@@ -60,6 +71,8 @@ impl Default for Config {
             border: true,
             theme: ThemeKind::Opaque,
             color: Rgba::rgb(0x2B, 0x57, 0x97),
+            taskbar: false,
+            taskbar_slot: Slot::Auto,
         }
     }
 }
@@ -139,6 +152,14 @@ mod tests {
         assert_eq!(cfg.color, Rgba::rgb(0xFF, 0x88, 0x00));
         assert!(parse(r#"color = "orange""#).is_err());
         assert!(parse(r#"theme = "glass""#).is_err());
+    }
+
+    #[test]
+    fn taskbar_options() {
+        let cfg = parse("taskbar = true\ntaskbar_slot = \"center\"").unwrap();
+        assert!(cfg.taskbar);
+        assert_eq!(cfg.taskbar_slot, Slot::Center);
+        assert!(parse(r#"taskbar_slot = "middle""#).is_err());
     }
 
     #[test]

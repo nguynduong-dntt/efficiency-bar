@@ -22,7 +22,9 @@ use crate::theme::adaptive::Wallpaper;
 use crate::theme::{self, Palette, ThemeKind, system};
 use crate::ui::{self, El};
 use std::cell::RefCell;
+use crate::taskbar;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 use tiny_skia::Pixmap;
@@ -31,6 +33,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,6 +43,26 @@ use windows::core::{Error, Result, w};
 const HOTKEY_ANCHOR: i32 = 2;
 /// Ctrl+Alt+T: cycle themes.
 const HOTKEY_THEME: i32 = 3;
+/// Ctrl+Alt+B: toggle docking in the taskbar.
+const HOTKEY_TASKBAR: i32 = 4;
+
+/// Taskbar mode: island height = taskbar height minus this (DIPs), and the
+/// gap kept from the tray or taskbar edge.
+const TASKBAR_INSET: f32 = 8.0;
+const TASKBAR_GAP: f32 = 8.0;
+
+/// Re-check our z-order shortly after a foreground change.
+const ZORDER_TIMER: usize = 3;
+const ZORDER_RECHECK_MS: u32 = 150;
+
+/// With an auto-hiding taskbar, check whether it's shown this often.
+const DOCK_POLL_TIMER: usize = 4;
+const DOCK_POLL_MS: u32 = 250;
+
+/// The taskbar we're docked to (for filtering its move events).
+static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Explorer broadcasts this when the taskbar is (re)created, e.g. after a restart.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 // Not exported by the `windows` crate's WindowsAndMessaging module. Without
 // these, a `match` arm would silently bind a catch-all variable instead.
@@ -85,6 +108,13 @@ struct Layout {
     y: i32,
     w: i32,
     h: i32,
+    /// Which edges the island hugs inside the canvas (the configured anchor,
+    /// or a bottom anchor when docked in the taskbar).
+    anchor: Anchor,
+    /// Resting island size in DIPs (shorter in the taskbar, to fit its band).
+    base: (f32, f32),
+    /// Docked in the taskbar right now.
+    docked: bool,
 }
 
 /// A 32-bit top-down DIB selected into a memory DC, reused across frames.
@@ -179,6 +209,14 @@ struct App {
     /// Acrylic window for the Blur theme (None if it couldn't be created).
     backdrop: Option<Backdrop>,
     backdrop_shown: bool,
+    /// Taskbar mode is on (it may still fall back if no bottom taskbar exists).
+    taskbar_mode: bool,
+    /// WinEvent hooks used while docked (z-order and taskbar movement).
+    hooks: Vec<HWINEVENTHOOK>,
+    /// Polling an auto-hiding taskbar's position.
+    dock_polling: bool,
+    /// A dock/undock was put off while the island was in use.
+    pending_relayout: bool,
 }
 
 /// What to do with the backdrop window after a frame is drawn.
@@ -195,8 +233,14 @@ impl App {
 
     fn retarget(&mut self) {
         let mode = self.island.mode(Instant::now());
-        let (w, h) = shape::size_for(mode, self.config.width, self.config.height, self.hovered);
+        let (bw, bh) = self.base();
+        let (w, h) = shape::size_for(mode, bw, bh, self.hovered);
         self.shape.set_target(w, h);
+    }
+
+    /// Resting island size in DIPs.
+    fn base(&self) -> (f32, f32) {
+        self.layout.map_or((self.config.width, self.config.height), |l| l.base)
     }
 }
 
@@ -230,6 +274,8 @@ pub fn run(config: Config) -> Result<()> {
         if RegisterClassW(&wc) == 0 {
             return Err(Error::from_win32());
         }
+
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
         // Created first so it starts below the content window.
         let backdrop = Backdrop::create(instance, config.corner_radius)
@@ -267,6 +313,10 @@ pub fn run(config: Config) -> Result<()> {
             *a.borrow_mut() = Some(App {
                 hwnd,
                 anchor: config.anchor,
+                taskbar_mode: config.taskbar,
+                hooks: Vec::new(),
+                dock_polling: false,
+                pending_relayout: false,
                 theme: config.theme,
                 palette,
                 wallpaper: Wallpaper::default(),
@@ -313,6 +363,7 @@ pub fn run(config: Config) -> Result<()> {
         for (id, key, name) in [
             (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P"),
             (HOTKEY_THEME, 'T', "Ctrl+Alt+T"),
+            (HOTKEY_TASKBAR, 'B', "Ctrl+Alt+B"),
         ] {
             if let Err(e) =
                 RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key as u32)
@@ -372,9 +423,9 @@ fn refresh_theme() {
         let wallpaper = match (a.theme, a.layout) {
             (ThemeKind::Adaptive, Some(l)) => {
                 // Sample the area right around the resting island.
-                let (w, h) = shape::size_for(Mode::Idle, a.config.width, a.config.height, false);
+                let (w, h) = shape::size_for(Mode::Idle, l.base.0, l.base.1, false);
                 let (w, h) = (placement::scale(w, l.dpi), placement::scale(h, l.dpi));
-                let (ox, oy) = placement::inner_offset(a.anchor, l.w as f32, l.h as f32, w as f32, h as f32);
+                let (ox, oy) = placement::inner_offset(l.anchor, l.w as f32, l.h as f32, w as f32, h as f32);
                 let (x, y) = (l.x + ox as i32, l.y + oy as i32);
                 let region = Rect { left: x, top: y, right: x + w, bottom: y + h };
                 a.wallpaper.sample(l.monitor, region)
@@ -404,26 +455,184 @@ fn refresh_theme() {
 /// changes) and reallocate the pixel buffers if its size changed.
 fn relayout() -> Result<()> {
     let (monitor, work, dpi) = primary_monitor()?;
-    let Some((cfg, anchor, old)) = with_app(|a| (a.config.clone(), a.anchor, a.layout)) else {
+    let Some((cfg, anchor, taskbar_mode, old, interacting)) = with_app(|a| {
+        (a.config.clone(), a.anchor, a.taskbar_mode, a.layout, a.island.expanded() || a.hovered)
+    }) else {
         return Ok(());
     };
+    let s = dpi as f32 / 96.0;
 
-    let (cw_dip, ch_dip) = shape::canvas_size(cfg.width, cfg.height);
+    // Dock only while the taskbar is fully on screen. An auto-hidden taskbar
+    // sends the island back to its normal `anchor` position until it returns.
+    let found = if taskbar_mode { taskbar::query(monitor) } else { None };
+    if taskbar_mode && found.is_none() {
+        eprintln!("island: no bottom taskbar found; using the `anchor` position instead");
+    }
+    let dock = found.filter(|t| taskbar::fully_shown(t.rect, monitor));
+
+    // Don't yank the island to the other end of the screen while you're
+    // hovering or using it; move once you're done.
+    if interacting && old.is_some_and(|l| l.docked != dock.is_some()) {
+        with_app(|a| a.pending_relayout = true);
+        return Ok(());
+    }
+    let base = match dock {
+        Some(t) => (cfg.width, ((t.rect.bottom - t.rect.top) as f32 / s - TASKBAR_INSET).max(20.0)),
+        None => (cfg.width, cfg.height),
+    };
+
+    let (cw_dip, ch_dip) = shape::canvas_size(base.0, base.1);
     let (cw, ch) = (placement::scale(cw_dip, dpi), placement::scale(ch_dip, dpi));
-    let (x, y) = placement::place(anchor, work, cw, ch, placement::scale(cfg.margin, dpi));
+    let (x, y, anchor) = match dock {
+        Some(t) => taskbar::place(
+            cfg.taskbar_slot,
+            t.rect,
+            t.tray_left,
+            t.left_aligned,
+            cw,
+            ch,
+            placement::scale(base.1, dpi),
+            placement::scale(TASKBAR_GAP, dpi),
+        ),
+        None => {
+            let (x, y) = placement::place(anchor, work, cw, ch, placement::scale(cfg.margin, dpi));
+            (x, y, anchor)
+        }
+    };
 
     let resized = old.is_none_or(|l| l.w != cw || l.h != ch);
     let surface = if resized { Some(Surface::new(cw, ch)?) } else { None };
 
     with_app(|a| {
-        a.layout = Some(Layout { monitor, dpi, x, y, w: cw, h: ch });
+        a.layout = Some(Layout { monitor, dpi, x, y, w: cw, h: ch, anchor, base, docked: dock.is_some() });
         if let Some(s) = surface {
             a.surface = Some(s);
             a.pixmap = Pixmap::new(cw as u32, ch as u32);
         }
+        a.pending_relayout = false;
+        a.retarget();
         a.dirty = true;
     });
+    if let Some(t) = found {
+        TASKBAR_HWND.store(t.hwnd.0 as isize, Ordering::Relaxed);
+    }
+    // Watch the taskbar whenever taskbar mode is on, docked or not; with
+    // auto-hide also poll, as Windows doesn't reliably report its slide.
+    let watch = found.is_some();
+    sync_hooks(watch);
+    sync_dock_poll(watch && taskbar::auto_hide());
     Ok(())
+}
+
+/// Start/stop polling the taskbar's position (auto-hide only).
+fn sync_dock_poll(on: bool) {
+    let Some((hwnd, was)) = with_app(|a| {
+        let was = a.dock_polling;
+        a.dock_polling = on;
+        (a.hwnd, was)
+    }) else {
+        return;
+    };
+    unsafe {
+        match (on, was) {
+            (true, false) => {
+                SetTimer(Some(hwnd), DOCK_POLL_TIMER, DOCK_POLL_MS, None);
+            }
+            (false, true) => {
+                let _ = KillTimer(Some(hwnd), DOCK_POLL_TIMER);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Re-dock/undock if the taskbar's visibility no longer matches the layout.
+fn check_dock() {
+    let Some((monitor, docked)) = with_app(|a| a.layout.map(|l| (l.monitor, l.docked))).flatten() else {
+        return;
+    };
+    let shown = taskbar::query(monitor).is_some_and(|t| taskbar::fully_shown(t.rect, monitor));
+    if shown != docked {
+        report(relayout());
+        refresh_theme();
+    }
+}
+
+/// Apply a dock change that was put off while the island was in use.
+fn flush_pending_relayout() {
+    if with_app(|a| a.pending_relayout && !(a.island.expanded() || a.hovered)) == Some(true) {
+        report(relayout());
+        refresh_theme();
+    }
+}
+
+/// Install the foreground-change hook while taskbar mode is watching the
+/// taskbar: the taskbar is topmost too and comes to the front when clicked,
+/// so re-assert our place above it (and re-check whether it's shown).
+///
+/// Taskbar *movement* isn't hooked: location-change events fire for every
+/// object in Explorer, the mouse cursor included, which kept the CPU busy.
+/// Size changes arrive as WM_SETTINGCHANGE; auto-hide sliding is polled.
+fn sync_hooks(watch: bool) {
+    let Some(installed) = with_app(|a| !a.hooks.is_empty()) else {
+        return;
+    };
+    match (watch, installed) {
+        (true, false) => {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let hook = unsafe {
+                SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event), 0, 0, flags)
+            };
+            if !hook.is_invalid() {
+                with_app(|a| a.hooks = vec![hook]);
+            }
+        }
+        (false, true) => unhook_all(),
+        _ => {}
+    }
+}
+
+fn unhook_all() {
+    for hook in with_app(|a| std::mem::take(&mut a.hooks)).unwrap_or_default() {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    }
+}
+
+/// WinEvent callback (delivered on our thread via the message loop).
+unsafe extern "system" fn win_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        check_dock();
+        reassert_topmost();
+        // The taskbar may raise itself again a moment later; check once more.
+        if let Some(own) = with_app(|a| a.hwnd) {
+            unsafe { SetTimer(Some(own), ZORDER_TIMER, ZORDER_RECHECK_MS, None) };
+        }
+    }
+}
+
+/// Put the island back on top of the topmost band (above the taskbar), with
+/// the blur backdrop directly beneath it.
+fn reassert_topmost() {
+    let Some((hwnd, backdrop)) = with_app(|a| (a.hwnd, a.backdrop.filter(|_| a.backdrop_shown))) else {
+        return;
+    };
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    }
+    if let Some(bd) = backdrop {
+        bd.restack(hwnd);
+    }
 }
 
 /// Advance the springs, draw, and present one frame.
@@ -446,7 +655,7 @@ fn frame() -> Result<()> {
         let (cw, ch) = (layout.w as f32, layout.h as f32);
         let (wd, hd) = app.shape.size();
         let (w, h) = ((wd * s).min(cw), (hd * s).min(ch));
-        let (x, y) = placement::inner_offset(app.anchor, cw, ch, w, h);
+        let (x, y) = placement::inner_offset(layout.anchor, cw, ch, w, h);
         // Sub-pixel while moving for smoothness; whole pixels at rest for crisp edges.
         let rect = if settled {
             IslandRect { x: x.round(), y: y.round(), w: w.round(), h: h.round() }
@@ -613,6 +822,7 @@ fn apply(hwnd: HWND, action: Action) {
         a.dirty = true;
     });
     sync_tick(hwnd);
+    flush_pending_relayout();
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -650,6 +860,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             if collapse == Some(true) {
                 unsafe { SetTimer(Some(hwnd), COLLAPSE_TIMER, COLLAPSE_AFTER_MS, None) };
             }
+            flush_pending_relayout();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == COLLAPSE_TIMER => {
@@ -657,6 +868,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             if with_app(|a| a.island.can_auto_collapse()) == Some(true) {
                 apply(hwnd, Action::Collapse);
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == DOCK_POLL_TIMER => {
+            check_dock();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == ZORDER_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), ZORDER_TIMER);
+            }
+            reassert_topmost();
+            LRESULT(0)
+        }
+        // Explorer restarted: the taskbar is a new window; re-dock to it.
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            unhook_all();
+            report(relayout());
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TICK_TIMER => {
@@ -731,6 +959,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     with_app(|a| {
                         a.anchor = a.anchor.next();
                         eprintln!("island: anchor -> {:?}", a.anchor);
+                    });
+                    report(relayout());
+                    refresh_theme();
+                }
+                HOTKEY_TASKBAR => {
+                    with_app(|a| {
+                        a.taskbar_mode = !a.taskbar_mode;
+                        eprintln!("island: taskbar mode {}", if a.taskbar_mode { "on" } else { "off" });
                     });
                     report(relayout());
                     refresh_theme();

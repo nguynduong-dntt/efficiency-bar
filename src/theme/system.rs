@@ -75,6 +75,11 @@ pub fn accent() -> Rgba {
     }
 }
 
+/// Whether the taskbar icons are left-aligned (Windows 11 defaults to centered).
+pub fn taskbar_left_aligned() -> bool {
+    read_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl") == Some(0)
+}
+
 /// The current desktop wallpaper image, if one is set.
 pub fn wallpaper_path() -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
