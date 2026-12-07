@@ -12,7 +12,7 @@ use crate::anim::shape::{self, IslandShape, Mode};
 use crate::backdrop::{self, Backdrop};
 use crate::config::{self, Config, MonitorChoice};
 use crate::tray::{self, Command, MenuState, Tray};
-use crate::{autostart, diag, fullscreen, open, watch};
+use crate::{autostart, clock, diag, fullscreen, open, watch};
 use crate::island::state::{Action, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
@@ -54,6 +54,19 @@ const HOTKEY_TASKBAR: i32 = 4;
 /// gap kept from the tray or taskbar edge.
 const TASKBAR_INSET: f32 = 8.0;
 const TASKBAR_GAP: f32 = 8.0;
+
+/// Startup animation, in seconds from launch: the dot pops in, stretches
+/// sideways at STRETCH_AT, its round ends ease into the island's corners from
+/// ROUND_AT over ROUND_FOR, then the content fades in and it's done.
+const INTRO_STRETCH_AT: f32 = 0.35;
+const INTRO_ROUND_AT: f32 = 0.75;
+const INTRO_ROUND_FOR: f32 = 0.35;
+const INTRO_END: f32 = INTRO_ROUND_AT + INTRO_ROUND_FOR;
+
+/// Updates the resting island's time when the minute changes.
+const CLOCK_TIMER: usize = 5;
+const WM_TIMECHANGE_MSG: u32 = 0x001E;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 /// Re-check our z-order shortly after a foreground change.
 const ZORDER_TIMER: usize = 3;
@@ -234,6 +247,8 @@ struct App {
     tray: Option<Tray>,
     /// Out of the way because a full-screen app is in front.
     hidden: bool,
+    /// When the startup animation began (None once it's over).
+    intro: Option<Instant>,
     /// Polling an auto-hiding taskbar's position.
     dock_polling: bool,
     /// A dock/undock was put off while the island was in use.
@@ -249,12 +264,17 @@ enum BackdropOp {
 
 impl App {
     fn busy(&self) -> bool {
-        self.dirty || !self.shape.settled() || self.fade_from.is_some()
+        self.dirty || !self.shape.settled() || self.fade_from.is_some() || self.intro.is_some()
     }
 
     fn retarget(&mut self) {
-        let mode = self.island.mode(Instant::now());
         let (bw, bh) = self.base();
+        // Startup: a dot first, as tall as the island, before it stretches.
+        if self.intro.is_some_and(|t| t.elapsed().as_secs_f32() < INTRO_STRETCH_AT) {
+            self.shape.set_target(bh, bh);
+            return;
+        }
+        let mode = self.island.mode(Instant::now());
         let (w, h) = shape::size_for(mode, bw, bh, self.hovered);
         self.shape.set_target(w, h);
     }
@@ -318,7 +338,8 @@ pub fn run(config: Config) -> Result<()> {
             None,
         )?;
 
-        let shape = IslandShape::new(config.width, config.height);
+        // Starts as nothing; the startup animation grows it from a dot.
+        let shape = IslandShape::new(0.0, 0.0);
         let text = TextRenderer::new();
         let palette = theme::resolve(
             config.theme,
@@ -335,6 +356,7 @@ pub fn run(config: Config) -> Result<()> {
                 hwnd,
                 tray: None,
                 hidden: false,
+                intro: Some(Instant::now()),
                 dock_polling: false,
                 pending_relayout: false,
                 palette,
@@ -365,6 +387,7 @@ pub fn run(config: Config) -> Result<()> {
 
         relayout()?;
         refresh_theme();
+        update_clock(hwnd);
         frame()?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
@@ -808,6 +831,9 @@ fn apply_config_file() {
     report(relayout());
     refresh_theme();
     update_fullscreen();
+    if let Some(hwnd) = with_app(|a| a.hwnd) {
+        update_clock(hwnd);
+    }
     diag::log("settings reloaded");
 }
 
@@ -847,6 +873,17 @@ fn frame() -> Result<()> {
         }
         app.dirty = false;
 
+        // Startup animation: once the dot has popped in, let it stretch out.
+        let intro = app.intro.map(|t| (now - t).as_secs_f32());
+        match intro {
+            Some(e) if e >= INTRO_END => {
+                app.intro = None;
+                app.retarget();
+            }
+            Some(e) if e >= INTRO_STRETCH_AT => app.retarget(),
+            _ => {}
+        }
+
         let s = layout.dpi as f32 / 96.0;
         let (cw, ch) = (layout.w as f32, layout.h as f32);
         let (wd, hd) = app.shape.size();
@@ -860,7 +897,8 @@ fn frame() -> Result<()> {
         };
 
         // Which content to show, and crossfade when its layout changes.
-        let view = app.island.view(now);
+        // (Nothing during the startup animation; it fades in at the end.)
+        let view = if intro.is_some_and(|e| e < INTRO_END) { View::Empty } else { app.island.view(now) };
         if view.same_kind(&app.view) {
             app.view = view;
         } else {
@@ -882,7 +920,20 @@ fn frame() -> Result<()> {
         // Lay content out for the island's current size; it's clipped to the shape.
         let content = ui::layout(&app.view, wd, hd, &app.palette);
 
-        let radius = app.config.corner_radius * s;
+        // Corners: fully round (a dot, then a pill) during the startup
+        // animation, easing into the island's own radius at the end.
+        let round = hd / 2.0;
+        let corner = app.config.corner_radius;
+        let radius_dip = match intro {
+            Some(e) if e < INTRO_ROUND_AT => round,
+            Some(e) if e < INTRO_END => {
+                let t = ((e - INTRO_ROUND_AT) / INTRO_ROUND_FOR).clamp(0.0, 1.0);
+                let t = t * t * (3.0 - 2.0 * t); // ease in-out
+                round + (corner - round) * t
+            }
+            _ => corner,
+        };
+        let radius = radius_dip * s;
         let pixmap = app.pixmap.as_mut()?;
         render::draw_frame(pixmap, rect, radius, &app.palette, s);
         let mask = render::island_mask(pixmap, rect, radius);
@@ -963,6 +1014,25 @@ fn report(result: Result<()>) {
 fn cancel_collapse(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), COLLAPSE_TIMER);
+    }
+}
+
+/// Refresh the resting island's date and time, and wake again exactly when
+/// the minute changes (or stop, if the clock is turned off).
+fn update_clock(hwnd: HWND) {
+    let show = with_app(|a| {
+        let clock = a.config.show_clock.then(clock::now);
+        a.island.set_clock(clock);
+        a.dirty = true;
+        a.config.show_clock
+    })
+    .unwrap_or(false);
+    unsafe {
+        if show {
+            SetTimer(Some(hwnd), CLOCK_TIMER, clock::ms_to_next_minute(), None);
+        } else {
+            let _ = KillTimer(Some(hwnd), CLOCK_TIMER);
+        }
     }
 }
 
@@ -1074,6 +1144,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 apply(hwnd, Action::Collapse);
             }
             LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == CLOCK_TIMER => {
+            update_clock(hwnd);
+            LRESULT(0)
+        }
+        // Clock changed, time zone changed, or the PC woke up: refresh now.
+        WM_TIMECHANGE_MSG => {
+            update_clock(hwnd);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC => {
+            update_clock(hwnd);
+            LRESULT(1)
         }
         WM_TIMER if wparam.0 == DOCK_POLL_TIMER => {
             check_dock();
@@ -1249,6 +1332,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             report(relayout());
             refresh_theme();
+            // Regional date/time formats may have changed.
+            update_clock(hwnd);
             let dark = system::dark_mode();
             with_app(|a| {
                 if let Some(t) = a.tray.as_mut() {

@@ -90,6 +90,8 @@ pub struct MediaView {
 pub enum View {
     /// Resting, nothing live.
     Empty,
+    /// Resting: the date on one side, the time on the other.
+    Clock { date: String, time: String },
     /// Expanded with no timer: quick-start buttons (and a way back to music).
     Picker { media: bool },
     Timer { label: String, ring: f32, running: bool, stopwatch: bool, compact: bool, media: bool },
@@ -104,7 +106,7 @@ impl View {
     /// Same layout (so a change is just new numbers, not a crossfade).
     pub fn same_kind(&self, other: &View) -> bool {
         match (self, other) {
-            (View::Empty, View::Empty) => true,
+            (View::Empty, View::Empty) | (View::Clock { .. }, View::Clock { .. }) => true,
             (View::Picker { media: a }, View::Picker { media: b }) => a == b,
             (
                 View::Timer { compact: a, stopwatch: s, media: m, .. },
@@ -154,6 +156,8 @@ pub struct Island {
     /// The notification showing (and until when), and those waiting.
     notice: Option<(Notice, Instant)>,
     notices: VecDeque<Notice>,
+    /// Date and time for the resting island (None = show nothing at rest).
+    clock: Option<(String, String)>,
 }
 
 impl Island {
@@ -169,6 +173,20 @@ impl Island {
             hud: None,
             notice: None,
             notices: VecDeque::new(),
+            clock: None,
+        }
+    }
+
+    /// The resting island's date and time text, or None to show nothing.
+    pub fn set_clock(&mut self, clock: Option<(String, String)>) {
+        self.clock = clock;
+    }
+
+    /// What to show when nothing is live.
+    fn resting(&self) -> View {
+        match &self.clock {
+            Some((date, time)) => View::Clock { date: date.clone(), time: time.clone() },
+            None => View::Empty,
         }
     }
 
@@ -329,7 +347,7 @@ impl Island {
             (Some(m), _) if m.playing => self.media_view(m, true, now),
             (_, Some(t)) => self.timer_view(t, true, now),
             (Some(m), None) if self.music_live(now) => self.media_view(m, true, now),
-            _ => View::Empty,
+            _ => self.resting(),
         }
     }
 
@@ -838,6 +856,23 @@ mod tests {
         j.handle(Action::Collapse, t0 + secs(1));
         j.push_notice(notice("n"), t0 + secs(1));
         assert_eq!(j.view(t0 + secs(1)), View::Done { compact: true });
+    }
+
+    #[test]
+    fn resting_island_shows_the_clock() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        assert_eq!(i.view(t0), View::Empty);
+        i.set_clock(Some(("Mon 7 Dec".into(), "11:24".into())));
+        assert_eq!(i.view(t0), View::Clock { date: "Mon 7 Dec".into(), time: "11:24".into() });
+        assert_eq!(i.mode(t0), Mode::Idle);
+        // A new minute updates in place, without a crossfade.
+        assert!(i.view(t0).same_kind(&View::Clock { date: "Mon 7 Dec".into(), time: "11:25".into() }));
+        // Anything live takes over, and the clock comes back after.
+        i.handle(Action::StartTimer(1), t0);
+        assert!(matches!(i.view(t0), View::Timer { .. }));
+        i.handle(Action::Stop, t0);
+        assert!(matches!(i.view(t0), View::Clock { .. }));
     }
 
     #[test]

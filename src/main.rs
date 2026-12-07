@@ -3,6 +3,7 @@
 
 mod anim;
 mod autostart;
+mod clock;
 mod backdrop;
 mod config;
 mod diag;

@@ -132,6 +132,11 @@ pub fn layout(view: &View, w: f32, h: f32, p: &Palette) -> Vec<El> {
     match view {
         View::Empty => vec![],
 
+        View::Clock { date, time } => vec![
+            text(16.0, h / 2.0, 14.0, 500, date, c.dim, Align::Left),
+            text(w - 16.0, h / 2.0, 15.0, 600, time, c.fg, Align::Right),
+        ],
+
         View::Timer { label, ring, running, compact: true, .. } => {
             let color = if *running { c.orange } else { c.dim };
             vec![compact_ring(*ring, color), text(w - 14.0, h / 2.0, 15.0, 600, label, color, Align::Right)]
@@ -491,8 +496,16 @@ mod tests {
     }
 
     #[test]
+    fn clock_puts_date_left_and_time_right() {
+        let els = layout(&View::Clock { date: "Mon 7 Dec".into(), time: "11:24".into() }, 200.0, 36.0, &palette());
+        assert!(matches!(&els[0], El::Text { text, align: Align::Left, .. } if text == "Mon 7 Dec"));
+        assert!(matches!(&els[1], El::Text { text, align: Align::Right, .. } if text == "11:24"));
+    }
+
+    #[test]
     fn compact_views_have_no_buttons() {
-        for view in [timer(true, false, false), View::Done { compact: true }, View::Empty, music(true, false, false), music(true, true, false)] {
+        let clock = View::Clock { date: "Mon 7 Dec".into(), time: "11:24".into() };
+        for view in [timer(true, false, false), View::Done { compact: true }, View::Empty, clock, music(true, false, false), music(true, true, false)] {
             assert!(buttons(&layout(&view, 320.0, 36.0, &palette())).is_empty());
         }
     }

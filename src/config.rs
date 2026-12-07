@@ -49,6 +49,9 @@ taskbar = false
 # (auto = next to the tray, or centered if your taskbar icons are left-aligned)
 taskbar_slot = "auto"
 
+# Show the date and time on the resting island.
+show_clock = true
+
 # Which monitor: primary | active (the monitor of the window you're using)
 monitor = "primary"
 
@@ -90,6 +93,7 @@ pub struct Config {
     pub taskbar_slot: Slot,
     pub monitor: MonitorChoice,
     pub hide_in_fullscreen: bool,
+    pub show_clock: bool,
 }
 
 impl Default for Config {
@@ -107,6 +111,7 @@ impl Default for Config {
             taskbar_slot: Slot::Auto,
             monitor: MonitorChoice::Primary,
             hide_in_fullscreen: true,
+            show_clock: true,
         }
     }
 }
