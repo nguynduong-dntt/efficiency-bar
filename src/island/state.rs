@@ -120,8 +120,9 @@ impl View {
             }
             // Level changes update in place; volume ↔ battery crossfades.
             (View::Hud(a), View::Hud(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
-            // Each new notification crossfades in.
-            (View::Notice(a), View::Notice(b)) => a == b,
+            // A newer message from the same app updates the banner in place
+            // (instantly); another app's notification crossfades in.
+            (View::Notice(a), View::Notice(b)) => !a.aumid.is_empty() && a.aumid == b.aumid,
             _ => false,
         }
     }
@@ -175,16 +176,35 @@ impl Island {
         self.notice.as_ref().filter(|(_, until)| now < *until).map(|(n, _)| n)
     }
 
-    /// Queue an incoming notification; it shows right away unless another is
-    /// showing or the island is expanded (then it waits its turn).
-    pub fn push_notice(&mut self, notice: Notice, now: Instant) {
-        self.notices.push_back(notice);
-        while self.notices.len() > NOTICE_QUEUE {
-            self.notices.pop_front();
+    /// An incoming notification. The newest always shows right away:
+    /// - from the same app as the banner on screen, it replaces it in place
+    ///   (counting how many it stands for), so a fast chat keeps up;
+    /// - from another app, it takes over, and the interrupted one goes back
+    ///   to the front of the queue;
+    /// - while expanded, it waits, merged with any others from its app.
+    pub fn push_notice(&mut self, mut notice: Notice, now: Instant) {
+        let same_app = |n: &Notice| !notice.aumid.is_empty() && n.aumid == notice.aumid;
+        // Anything still waiting from this app is superseded by the newest.
+        let before = self.notices.len();
+        let merged: u32 = self.notices.iter().filter(|n| same_app(n)).map(|n| n.count).sum();
+        self.notices.retain(|n| !same_app(n));
+        if self.notices.len() != before {
+            notice.count += merged;
         }
-        if self.notice_at(now).is_none() {
-            self.next_notice(now);
+
+        if self.expanded {
+            self.notices.push_back(notice);
+            while self.notices.len() > NOTICE_QUEUE {
+                self.notices.pop_front();
+            }
+            return;
         }
+        match self.notice.take() {
+            Some((current, until)) if now < until && same_app(&current) => notice.count += current.count,
+            Some((current, until)) if now < until => self.notices.push_front(current),
+            _ => {}
+        }
+        self.notice = Some((notice, now + NOTICE_TIME));
     }
 
     /// The notification on screen right now, if any.
@@ -666,15 +686,76 @@ mod tests {
         assert!(!View::Hud(VOL).same_kind(&View::Hud(battery)));
     }
 
-    fn notice(title: &str) -> Notice {
+    fn from(app: &str, title: &str) -> Notice {
         Notice {
-            app: "Chrome".into(),
-            aumid: "Chrome".into(),
+            app: app.into(),
+            aumid: app.into(),
             title: title.into(),
             body: "body".into(),
             icon: None,
             received: std::time::UNIX_EPOCH,
+            count: 1,
         }
+    }
+
+    fn notice(title: &str) -> Notice {
+        from("Chrome", title)
+    }
+
+    fn counted(n: Notice, count: u32) -> Notice {
+        Notice { count, ..n }
+    }
+
+    #[test]
+    fn a_fast_chat_updates_the_banner_in_place() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.push_notice(from("Discord", "hi"), t0);
+        let first = i.view(t0);
+        // Messages 300 ms apart: each shows immediately, with a running count.
+        for (k, text) in ["are you there?", "hello??", "ok call me"].iter().enumerate() {
+            let t = t0 + Duration::from_millis(300 * (k as u64 + 1));
+            i.push_notice(from("Discord", text), t);
+            assert_eq!(i.current_notice(t), Some(counted(from("Discord", text), k as u32 + 2)));
+        }
+        // Same app: no crossfade between them.
+        assert!(first.same_kind(&i.view(t0 + Duration::from_millis(900))));
+        // The timer restarted with the last message.
+        let last = t0 + Duration::from_millis(900);
+        i.tick(last + NOTICE_TIME - Duration::from_millis(1));
+        assert!(i.current_notice(last + NOTICE_TIME - Duration::from_millis(1)).is_some());
+        // Nothing is left waiting behind it.
+        i.tick(last + NOTICE_TIME);
+        assert_eq!(i.current_notice(last + NOTICE_TIME), None);
+    }
+
+    #[test]
+    fn another_app_takes_over_and_the_interrupted_one_returns() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.push_notice(from("Discord", "hi"), t0);
+        i.push_notice(from("Snipping Tool", "Screenshot copied"), t0 + secs(1));
+        assert_eq!(i.current_notice(t0 + secs(1)), Some(from("Snipping Tool", "Screenshot copied")));
+        assert!(!View::Notice(from("Discord", "hi")).same_kind(&i.view(t0 + secs(1))));
+        i.handle(Action::DismissNotice, t0 + secs(2));
+        assert_eq!(i.current_notice(t0 + secs(2)), Some(from("Discord", "hi")));
+    }
+
+    #[test]
+    fn bursts_while_expanded_wait_as_one() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.handle(Action::Expand, t0);
+        for text in ["a", "b", "c"] {
+            i.push_notice(from("Discord", text), t0);
+        }
+        i.push_notice(from("Brave", "video"), t0);
+        i.handle(Action::Collapse, t0);
+        i.tick(t0);
+        // The Discord burst is one banner (newest text, count 3), then Brave.
+        assert_eq!(i.current_notice(t0), Some(counted(from("Discord", "c"), 3)));
+        i.handle(Action::DismissNotice, t0);
+        assert_eq!(i.current_notice(t0), Some(from("Brave", "video")));
     }
 
     #[test]
@@ -697,10 +778,10 @@ mod tests {
     fn opening_moves_on_like_dismiss() {
         let t0 = Instant::now();
         let mut i = Island::new(t0);
-        i.push_notice(notice("a"), t0);
-        i.push_notice(notice("b"), t0);
+        i.push_notice(from("Chrome", "a"), t0);
+        i.push_notice(from("Discord", "b"), t0);
         assert_eq!(i.handle(Action::OpenNotice, t0), None);
-        assert_eq!(i.current_notice(t0), Some(notice("b")));
+        assert_eq!(i.current_notice(t0), Some(from("Chrome", "a")));
     }
 
     #[test]
@@ -717,19 +798,19 @@ mod tests {
     }
 
     #[test]
-    fn notifications_queue_one_after_another() {
+    fn interrupted_notifications_come_back_in_order() {
         let t0 = Instant::now();
         let mut i = Island::new(t0);
-        for t in ["a", "b", "c", "d", "e"] {
-            i.push_notice(notice(t), t0);
+        for app in ["A", "B", "C"] {
+            i.push_notice(from(app, "x"), t0);
         }
-        assert_eq!(i.view(t0), View::Notice(notice("a")));
-        // Only the newest NOTICE_QUEUE wait; the oldest extras were dropped.
+        // Newest first; each interrupted one returns, most recent first.
+        assert_eq!(i.view(t0), View::Notice(from("C", "x")));
         i.handle(Action::DismissNotice, t0);
-        assert_eq!(i.view(t0), View::Notice(notice("c")));
+        assert_eq!(i.view(t0), View::Notice(from("B", "x")));
         let t1 = t0 + NOTICE_TIME;
         i.tick(t1);
-        assert_eq!(i.view(t1), View::Notice(notice("d")));
+        assert_eq!(i.view(t1), View::Notice(from("A", "x")));
     }
 
     #[test]

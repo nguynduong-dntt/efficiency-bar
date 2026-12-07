@@ -226,11 +226,13 @@ fn notice_layout(n: &Notice, c: &Colors, w: f32, h: f32) -> Vec<El> {
         El::Image { rect: R { x: left, y: cy - icon / 2.0, w: icon, h: icon }, art: n.icon.clone(), radius: 8.0, placeholder: c.chip },
         chip(c, w - 14.0 - dismiss_w, cy - CHIP_H / 2.0, dismiss_w, "Dismiss", Action::DismissNotice),
     ];
+    // "Discord · 4 new" when the banner stands for a burst of messages.
+    let app = if n.count > 1 { format!("{} · {} new", n.app, n.count) } else { n.app.clone() };
     if n.body.is_empty() {
-        els.push(clipped(tx, cy - 10.0, 12.0, 400, &n.app, c.dim, text_w));
+        els.push(clipped(tx, cy - 10.0, 12.0, 400, &app, c.dim, text_w));
         els.push(clipped(tx, cy + 9.0, 15.0, 600, &n.title, c.fg, text_w));
     } else {
-        els.push(clipped(tx, cy - 20.0, 12.0, 400, &n.app, c.dim, text_w));
+        els.push(clipped(tx, cy - 20.0, 12.0, 400, &app, c.dim, text_w));
         els.push(clipped(tx, cy - 1.0, 15.0, 600, &n.title, c.fg, text_w));
         els.push(clipped(tx, cy + 18.0, 13.0, 400, &n.body, c.dim, text_w));
     }
@@ -559,7 +561,15 @@ mod tests {
             body: "Select here to mark up and share.".into(),
             icon: None,
             received: std::time::SystemTime::now(),
+            count: 1,
         }
+    }
+
+    #[test]
+    fn a_burst_shows_its_count() {
+        let (w, h) = size_for(Mode::Notice, 200.0, 36.0, false);
+        let n = Notice { app: "Discord".into(), count: 4, ..sample_notice() };
+        assert_eq!(texts(&layout(&View::Notice(n), w, h, &palette()))[0], "Discord · 4 new");
     }
 
     #[test]

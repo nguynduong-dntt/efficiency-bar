@@ -1196,6 +1196,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     body: body.into(),
                     icon: None,
                     received: std::time::SystemTime::now(),
+                    count: 1,
                 };
                 a.island.push_notice(n, Instant::now());
                 a.retarget();

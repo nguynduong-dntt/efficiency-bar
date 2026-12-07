@@ -47,6 +47,9 @@ pub struct Notice {
     pub icon: Option<Art>,
     /// When it arrived (wall clock, to match files it may refer to).
     pub received: SystemTime,
+    /// How many notifications from this app this banner stands for (a fast
+    /// chat shows its newest message with a count, instead of queueing).
+    pub count: u32,
 }
 
 /// Whether this process runs with a package identity (the sparse package).
@@ -172,7 +175,7 @@ fn read(n: &UserNotification) -> Option<Notice> {
         texts.len(),
         if icon.is_some() { "found" } else { "missing" }
     ));
-    Some(Notice { app, aumid, title, body, icon, received: SystemTime::now() })
+    Some(Notice { app, aumid, title, body, icon, received: SystemTime::now(), count: 1 })
 }
 
 /// An app's icon as the Start menu shows it, via `shell:AppsFolder\<AUMID>`.
