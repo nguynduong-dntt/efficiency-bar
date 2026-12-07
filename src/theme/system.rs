@@ -80,6 +80,11 @@ pub fn taskbar_left_aligned() -> bool {
     read_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl") == Some(0)
 }
 
+/// Whether the taskbar's Widgets button is shown (Windows 11 shows it by default).
+pub fn taskbar_widgets() -> bool {
+    read_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa") != Some(0)
+}
+
 /// The current desktop wallpaper image, if one is set.
 pub fn wallpaper_path() -> Option<PathBuf> {
     let mut buf = [0u16; 1024];

@@ -9,6 +9,7 @@
 //! `GetMessageW`, using no CPU.
 
 use crate::anim::shape::{self, IslandShape, Mode};
+use crate::anim::spring::Spring;
 use crate::backdrop::{self, Backdrop};
 use crate::config::{self, Config, MonitorChoice};
 use crate::tray::{self, Command, MenuState, Tray};
@@ -63,6 +64,11 @@ const INTRO_STRETCH_AT: f32 = 0.35;
 const INTRO_ROUND_AT: f32 = 0.75;
 const INTRO_ROUND_FOR: f32 = 0.35;
 const INTRO_END: f32 = INTRO_ROUND_AT + INTRO_ROUND_FOR;
+
+/// Gliding between positions (docking, undocking, changing position): a
+/// soft spring with almost no overshoot.
+const SLIDE_STIFFNESS: f32 = 140.0;
+const SLIDE_RATIO: f32 = 0.92;
 
 /// Updates the resting island's time (and checks alarms) when the minute changes.
 const CLOCK_TIMER: usize = 5;
@@ -252,6 +258,11 @@ struct App {
     hidden: bool,
     /// When the startup animation began (None once it's over).
     intro: Option<Instant>,
+    /// Offset (px) gliding to zero after a move, so the island slides from
+    /// where it was to where it's going instead of jumping.
+    slide: (Spring, Spring),
+    /// Where the island's top-left was on screen in the last frame.
+    island_origin: Option<(f32, f32)>,
     /// When a ringing alarm last beeped.
     last_beep: Option<Instant>,
     /// The minute alarms were last checked for (so each rings once).
@@ -271,7 +282,11 @@ enum BackdropOp {
 
 impl App {
     fn busy(&self) -> bool {
-        self.dirty || !self.shape.settled() || self.fade_from.is_some() || self.intro.is_some()
+        self.dirty || !self.shape.settled() || !self.slide_settled() || self.fade_from.is_some() || self.intro.is_some()
+    }
+
+    fn slide_settled(&self) -> bool {
+        self.slide.0.settled() && self.slide.1.settled()
     }
 
     fn retarget(&mut self) {
@@ -367,6 +382,8 @@ pub fn run(config: Config) -> Result<()> {
                 tray: None,
                 hidden: false,
                 intro: Some(Instant::now()),
+                slide: (Spring::new(0.0, SLIDE_STIFFNESS, SLIDE_RATIO), Spring::new(0.0, SLIDE_STIFFNESS, SLIDE_RATIO)),
+                island_origin: None,
                 dock_polling: false,
                 pending_relayout: false,
                 palette,
@@ -590,9 +607,7 @@ fn relayout() -> Result<()> {
     let (x, y, anchor) = match dock {
         Some(t) => taskbar::place(
             cfg.taskbar_slot,
-            t.rect,
-            t.tray_left,
-            t.left_aligned,
+            &t,
             cw,
             ch,
             placement::scale(base.1, dpi),
@@ -608,6 +623,27 @@ fn relayout() -> Result<()> {
     let surface = if resized { Some(Surface::new(cw, ch)?) } else { None };
 
     with_app(|a| {
+        // Slide from where the island is now to its new place: start the
+        // move offset by the difference, which then glides to zero. Not
+        // across monitors or DPI changes, where a jump is expected.
+        let s = dpi as f32 / 96.0;
+        let (sw, sh) = a.shape.size();
+        let (iw, ih) = ((sw * s).min(cw as f32), (sh * s).min(ch as f32));
+        let (ox, oy) = placement::inner_offset(anchor, cw as f32, ch as f32, iw, ih);
+        let new_origin = (x as f32 + ox, y as f32 + oy);
+        let same_screen = old.is_some_and(|l| l.hmon == hmon.0 as isize && l.dpi == dpi);
+        match (a.island_origin, same_screen) {
+            (Some((px, py)), true) => {
+                a.slide.0.value = px - new_origin.0;
+                a.slide.1.value = py - new_origin.1;
+                a.slide.0.retarget(0.0, SLIDE_RATIO);
+                a.slide.1.retarget(0.0, SLIDE_RATIO);
+            }
+            _ => {
+                a.slide.0 = Spring::new(0.0, SLIDE_STIFFNESS, SLIDE_RATIO);
+                a.slide.1 = Spring::new(0.0, SLIDE_STIFFNESS, SLIDE_RATIO);
+            }
+        }
         a.layout = Some(Layout {
             monitor,
             dpi,
@@ -718,12 +754,20 @@ unsafe extern "system" fn win_event(
 
 /// Hide while a full-screen app is in front on our monitor; come back after.
 fn update_fullscreen() {
-    let Some((own, enabled, hmon, was_hidden, backdrop)) = with_app(|a| {
-        (a.hwnd, a.config.hide_in_fullscreen, a.layout.map(|l| l.hmon), a.hidden, a.backdrop.filter(|_| a.backdrop_shown))
+    let Some((own, enabled, exceptions, hmon, was_hidden, backdrop)) = with_app(|a| {
+        (
+            a.hwnd,
+            a.config.hide_in_fullscreen,
+            a.config.fullscreen_exceptions.clone(),
+            a.layout.map(|l| l.hmon),
+            a.hidden,
+            a.backdrop.filter(|_| a.backdrop_shown),
+        )
     }) else {
         return;
     };
-    let hide = enabled && hmon.is_some_and(|m| fullscreen::foreground_fullscreen_on(HMONITOR(m as *mut c_void), own));
+    let hide = enabled
+        && hmon.is_some_and(|m| fullscreen::foreground_fullscreen_on(HMONITOR(m as *mut c_void), own, &exceptions));
     if hide == was_hidden {
         return;
     }
@@ -879,13 +923,18 @@ fn frame() -> Result<()> {
         let now = Instant::now();
         let dt = app.last_tick.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32());
         app.shape.step(dt);
+        app.slide.0.step(dt);
+        app.slide.1.step(dt);
         let settled = app.shape.settled();
         if settled {
             app.shape.snap();
-            app.last_tick = None;
-        } else {
-            app.last_tick = Some(now);
         }
+        if app.slide_settled() {
+            app.slide.0.snap();
+            app.slide.1.snap();
+        }
+        // Keep real frame timing while anything still moves.
+        app.last_tick = if settled && app.slide_settled() && app.intro.is_none() { None } else { Some(now) };
         app.dirty = false;
 
         // Startup animation: once the dot has popped in, let it stretch out.
@@ -959,6 +1008,10 @@ fn frame() -> Result<()> {
         render::draw_content(pixmap, mask.as_ref(), &mut app.text, &content, rect, s, new_alpha);
         app.content = content;
         app.content_rect = Some((rect, s));
+        // The window follows the slide offset (whole pixels), carrying the island.
+        let (dx, dy) = (app.slide.0.value.round(), app.slide.1.value.round());
+        let (win_x, win_y) = (layout.x + dx as i32, layout.y + dy as i32);
+        app.island_origin = Some((win_x as f32 + rect.x, win_y as f32 + rect.y));
         let surface = app.surface.as_mut()?;
         render::to_bgra(pixmap, surface.pixels());
 
@@ -968,7 +1021,7 @@ fn frame() -> Result<()> {
             (Some(bd), true) => {
                 let dwm_radius = backdrop::dwm_corner_radius(app.config.corner_radius) * s;
                 let inset = backdrop::corner_inset(radius, dwm_radius, s.max(1.0));
-                let (sx, sy) = (layout.x as f32 + rect.x, layout.y as f32 + rect.y);
+                let (sx, sy) = (win_x as f32 + rect.x, win_y as f32 + rect.y);
                 let (x0, y0) = ((sx + inset).ceil() as i32, (sy + inset).ceil() as i32);
                 let (x1, y1) = ((sx + rect.w - inset).floor() as i32, (sy + rect.h - inset).floor() as i32);
                 let placement = backdrop::Placement {
@@ -977,9 +1030,18 @@ fn frame() -> Result<()> {
                     w: x1 - x0,
                     h: y1 - y0,
                 };
-                let show = !app.backdrop_shown;
-                app.backdrop_shown = true;
-                BackdropOp::Place(bd, placement, show)
+                if placement.w > 0 && placement.h > 0 {
+                    let show = !app.backdrop_shown;
+                    app.backdrop_shown = true;
+                    BackdropOp::Place(bd, placement, show)
+                } else if app.backdrop_shown {
+                    // Too small to show (e.g. the startup dot): hide it, and
+                    // remember that, so it's shown again once there's room.
+                    app.backdrop_shown = false;
+                    BackdropOp::Hide(bd)
+                } else {
+                    BackdropOp::Nothing
+                }
             }
             (Some(bd), false) if app.backdrop_shown => {
                 app.backdrop_shown = false;
@@ -987,11 +1049,11 @@ fn frame() -> Result<()> {
             }
             _ => BackdropOp::Nothing,
         };
-        Some((app.hwnd, surface.dc, layout, op))
+        Some((app.hwnd, surface.dc, layout, op, (win_x, win_y)))
     })
     .flatten();
 
-    let Some((hwnd, dc, layout, op)) = job else {
+    let Some((hwnd, dc, layout, op, (win_x, win_y))) = job else {
         return Ok(());
     };
     match op {
@@ -1009,7 +1071,7 @@ fn frame() -> Result<()> {
         UpdateLayeredWindow(
             hwnd,
             None,
-            Some(&POINT { x: layout.x, y: layout.y }),
+            Some(&POINT { x: win_x, y: win_y }),
             Some(&SIZE { cx: layout.w, cy: layout.h }),
             Some(dc),
             Some(&POINT { x: 0, y: 0 }),

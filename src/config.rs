@@ -61,6 +61,11 @@ monitor = "primary"
 
 # Get out of the way while a full-screen app (game, video, F11) is in front.
 hide_in_fullscreen = true
+
+# Full-screen apps that the island stays visible over (program names).
+# Snipping Tool's capture screen is full-screen; keeping the island visible
+# means it shows up in your screenshots.
+fullscreen_exceptions = ["SnippingTool", "ScreenClippingHost"]
 "##;
 
 /// Which monitor the island lives on.
@@ -97,6 +102,7 @@ pub struct Config {
     pub taskbar_slot: Slot,
     pub monitor: MonitorChoice,
     pub hide_in_fullscreen: bool,
+    pub fullscreen_exceptions: Vec<String>,
     pub show_clock: bool,
     pub alarms: Vec<String>,
 }
@@ -116,6 +122,7 @@ impl Default for Config {
             taskbar_slot: Slot::Auto,
             monitor: MonitorChoice::Primary,
             hide_in_fullscreen: true,
+            fullscreen_exceptions: vec!["SnippingTool".into(), "ScreenClippingHost".into()],
             show_clock: true,
             alarms: Vec::new(),
         }
@@ -175,8 +182,9 @@ fn parse(text: &str) -> Result<Config, toml::de::Error> {
 pub fn save(key: &str, value: &str) {
     let Some(path) = path() else { return };
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_TOML.to_string());
-    if let Err(e) = std::fs::write(&path, set_value(&text, key, value)) {
-        crate::diag::log(&format!("could not save {key} to {}: {e}", path.display()));
+    match std::fs::write(&path, set_value(&text, key, value)) {
+        Ok(()) => crate::diag::log(&format!("saved {key} = {value}")),
+        Err(e) => crate::diag::log(&format!("could not save {key} to {}: {e}", path.display())),
     }
 }
 

@@ -6,11 +6,16 @@
 //! F11 too, which changes a window's size without changing focus.
 
 use crate::placement::Rect;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, WS_CAPTION,
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    WS_CAPTION,
+};
+use windows::core::PWSTR;
 
 /// Desktop and taskbar windows can span the monitor without being "apps".
 const SHELL_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
@@ -25,8 +30,40 @@ pub fn is_fullscreen(window: Rect, monitor: Rect, has_caption: bool) -> bool {
     covers && !has_caption
 }
 
-/// Whether the foreground window is full-screen on `monitor`.
-pub fn foreground_fullscreen_on(monitor: HMONITOR, own: HWND) -> bool {
+/// Whether a program name matches one of the exceptions (case-insensitive,
+/// ignoring ".exe": "SnippingTool" matches "SnippingTool.exe").
+pub fn is_exception(program: &str, exceptions: &[String]) -> bool {
+    let name = program.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    exceptions.iter().any(|e| {
+        let e = e.trim().to_ascii_lowercase();
+        let e = e.strip_suffix(".exe").unwrap_or(&e);
+        !e.is_empty() && name == e
+    })
+}
+
+/// The file name of the program that owns `hwnd`, e.g. "SnippingTool.exe".
+fn program_of(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(process);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+}
+
+/// Whether a full-screen app the island should make way for is in front on
+/// `monitor`. Programs listed in `exceptions` (like Snipping Tool) don't
+/// count, so the island stays visible, and appears in screenshots.
+pub fn foreground_fullscreen_on(monitor: HMONITOR, own: HWND, exceptions: &[String]) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() || fg == own {
@@ -48,7 +85,20 @@ pub fn foreground_fullscreen_on(monitor: HMONITOR, own: HWND) -> bool {
         }
         let rect = |r: RECT| Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        is_fullscreen(rect(r), rect(info.rcMonitor), style & WS_CAPTION.0 == WS_CAPTION.0)
+        if !is_fullscreen(rect(r), rect(info.rcMonitor), style & WS_CAPTION.0 == WS_CAPTION.0) {
+            return false;
+        }
+        match program_of(fg) {
+            Some(program) if is_exception(&program, exceptions) => {
+                crate::diag::log(&format!("full-screen {program} is an exception: staying visible"));
+                false
+            }
+            Some(program) => {
+                crate::diag::log(&format!("full-screen app in front: {program}"));
+                true
+            }
+            None => true,
+        }
     }
 }
 
@@ -63,6 +113,17 @@ mod tests {
         assert!(is_fullscreen(MONITOR, MONITOR, false));
         // Some games overshoot the monitor by a few pixels.
         assert!(is_fullscreen(Rect { left: -2, top: -2, right: 3842, bottom: 2162 }, MONITOR, false));
+    }
+
+    #[test]
+    fn exceptions_match_program_names_loosely() {
+        let list = vec!["SnippingTool".to_string(), "vlc.exe".to_string(), " ".to_string()];
+        assert!(is_exception("SnippingTool.exe", &list));
+        assert!(is_exception("snippingtool.EXE", &list));
+        assert!(is_exception("VLC.exe", &list));
+        assert!(!is_exception("chrome.exe", &list));
+        // A blank entry matches nothing.
+        assert!(!is_exception(".exe", &list));
     }
 
     #[test]

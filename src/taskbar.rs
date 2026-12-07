@@ -1,8 +1,8 @@
 //! Taskbar mode: dock the island inside the Windows taskbar.
 //!
-//! The compact island sits in an empty part of the taskbar (by default just
-//! left of the system tray, or centered when the taskbar icons are
-//! left-aligned) and expands upward out of it. With an auto-hiding taskbar,
+//! The compact island sits in an empty part of the taskbar (by default the
+//! left corner when the taskbar icons are centered, or the center when
+//! they're left-aligned) and expands upward out of it. With an auto-hiding taskbar,
 //! the island docks only while the taskbar is fully shown; while it's hidden
 //! the island returns to its normal `anchor` position.
 
@@ -17,7 +17,8 @@ use windows::core::w;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Slot {
-    /// Right (next to the tray) for centered icons; center for left-aligned icons.
+    /// The left corner for centered icons (or next to the tray, if the
+    /// Widgets button is using that corner); the center for left-aligned icons.
     #[default]
     Auto,
     Left,
@@ -33,6 +34,8 @@ pub struct TaskbarInfo {
     /// Left edge of the notification area (clock, tray icons), if found.
     pub tray_left: Option<i32>,
     pub left_aligned: bool,
+    /// The Widgets button is shown (it sits in the left corner).
+    pub widgets: bool,
 }
 
 fn rect(r: RECT) -> Rect {
@@ -49,6 +52,7 @@ fn window_rect(hwnd: HWND) -> Option<Rect> {
 /// a secondary monitor's own taskbar (which has no tray).
 pub fn query(monitor: Rect) -> Option<TaskbarInfo> {
     let left_aligned = crate::theme::system::taskbar_left_aligned();
+    let widgets = crate::theme::system::taskbar_widgets();
     unsafe {
         if let Ok(main) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if let Some(tb) = window_rect(main).filter(|tb| at_bottom(*tb, monitor)) {
@@ -56,13 +60,13 @@ pub fn query(monitor: Rect) -> Option<TaskbarInfo> {
                     .ok()
                     .and_then(window_rect)
                     .map(|t| t.left);
-                return Some(TaskbarInfo { hwnd: main, rect: tb, tray_left, left_aligned });
+                return Some(TaskbarInfo { hwnd: main, rect: tb, tray_left, left_aligned, widgets });
             }
         }
         let mut after: Option<HWND> = None;
         while let Ok(secondary) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
             if let Some(tb) = window_rect(secondary).filter(|tb| at_bottom(*tb, monitor)) {
-                return Some(TaskbarInfo { hwnd: secondary, rect: tb, tray_left: None, left_aligned });
+                return Some(TaskbarInfo { hwnd: secondary, rect: tb, tray_left: None, left_aligned, widgets });
             }
             after = Some(secondary);
         }
@@ -90,32 +94,30 @@ fn at_bottom(tb: Rect, monitor: Rect) -> bool {
     w > h && on_monitor && tb.top > (monitor.top + monitor.bottom) / 2
 }
 
+/// Which slot `Auto` means for this taskbar: the center when the icons are
+/// left-aligned; otherwise the free left corner, unless the Widgets button
+/// is there, in which case next to the tray.
+pub fn resolve(slot: Slot, left_aligned: bool, widgets: bool) -> Slot {
+    match slot {
+        Slot::Auto if left_aligned => Slot::Center,
+        Slot::Auto if widgets => Slot::Right,
+        Slot::Auto => Slot::Left,
+        s => s,
+    }
+}
+
 /// Where to put a `cw`×`ch` canvas whose island rests at `island_h` pixels
 /// tall inside the taskbar `tb`: returns the canvas's top-left and the
 /// anchor that makes the island grow upward (and inward) from its slot.
-#[allow(clippy::too_many_arguments)]
-pub fn place(
-    slot: Slot,
-    tb: Rect,
-    tray_left: Option<i32>,
-    left_aligned: bool,
-    cw: i32,
-    ch: i32,
-    island_h: i32,
-    gap: i32,
-) -> (i32, i32, Anchor) {
+pub fn place(slot: Slot, tb: &TaskbarInfo, cw: i32, ch: i32, island_h: i32, gap: i32) -> (i32, i32, Anchor) {
+    let r = tb.rect;
     // Center the resting island vertically in the taskbar band.
-    let inset = ((tb.bottom - tb.top - island_h) / 2).max(0);
-    let y = tb.bottom - inset - ch;
-    let slot = match slot {
-        Slot::Auto if left_aligned => Slot::Center,
-        Slot::Auto => Slot::Right,
-        s => s,
-    };
-    match slot {
-        Slot::Left => (tb.left + gap, y, Anchor::BottomLeft),
-        Slot::Center => (tb.left + (tb.right - tb.left - cw) / 2, y, Anchor::BottomCenter),
-        _ => (tray_left.unwrap_or(tb.right) - gap - cw, y, Anchor::BottomRight),
+    let inset = ((r.bottom - r.top - island_h) / 2).max(0);
+    let y = r.bottom - inset - ch;
+    match resolve(slot, tb.left_aligned, tb.widgets) {
+        Slot::Left => (r.left + gap, y, Anchor::BottomLeft),
+        Slot::Center => (r.left + (r.right - r.left - cw) / 2, y, Anchor::BottomCenter),
+        _ => (tb.tray_left.unwrap_or(r.right) - gap - cw, y, Anchor::BottomRight),
     }
 }
 
@@ -127,25 +129,37 @@ mod tests {
     const MONITOR: Rect = Rect { left: 0, top: 0, right: 3840, bottom: 2160 };
     const TB: Rect = Rect { left: 0, top: 2064, right: 3840, bottom: 2160 };
 
+    fn info(rect: Rect, left_aligned: bool, widgets: bool) -> TaskbarInfo {
+        TaskbarInfo { hwnd: HWND::default(), rect, tray_left: Some(3276), left_aligned, widgets }
+    }
+
     #[test]
-    fn auto_docks_left_of_the_tray_for_centered_icons() {
-        let (x, y, anchor) = place(Slot::Auto, TB, Some(3276), false, 900, 400, 80, 16);
-        assert_eq!(anchor, Anchor::BottomRight);
-        assert_eq!(x + 900, 3276 - 16);
+    fn auto_docks_in_the_left_corner_for_centered_icons() {
+        let (x, y, anchor) = place(Slot::Auto, &info(TB, false, false), 900, 400, 80, 16);
+        assert_eq!((x, anchor), (16, Anchor::BottomLeft));
         // Island (80 px) centered in the 96 px band: 8 px from the bottom.
         assert_eq!(y + 400, 2160 - 8);
     }
 
     #[test]
+    fn auto_avoids_the_widgets_button() {
+        let (x, _, anchor) = place(Slot::Auto, &info(TB, false, true), 900, 400, 80, 16);
+        assert_eq!(anchor, Anchor::BottomRight);
+        assert_eq!(x + 900, 3276 - 16);
+    }
+
+    #[test]
     fn auto_centers_for_left_aligned_icons() {
-        let (x, _, anchor) = place(Slot::Auto, TB, Some(3276), true, 900, 400, 80, 16);
+        let (x, _, anchor) = place(Slot::Auto, &info(TB, true, false), 900, 400, 80, 16);
         assert_eq!((x, anchor), ((3840 - 900) / 2, Anchor::BottomCenter));
     }
 
     #[test]
     fn explicit_slots() {
-        assert_eq!(place(Slot::Left, TB, None, false, 900, 400, 80, 16).0, 16);
-        assert_eq!(place(Slot::Right, TB, None, false, 900, 400, 80, 16).0, 3840 - 16 - 900);
+        let mut tb = info(TB, false, false);
+        tb.tray_left = None;
+        assert_eq!(place(Slot::Left, &tb, 900, 400, 80, 16).0, 16);
+        assert_eq!(place(Slot::Right, &tb, 900, 400, 80, 16).0, 3840 - 16 - 900);
     }
 
     #[test]
@@ -153,7 +167,7 @@ mod tests {
         // Hidden: only 2 px peek above the screen edge.
         let hidden = Rect { left: 0, top: 2158, right: 3840, bottom: 2254 };
         assert!(at_bottom(hidden, MONITOR));
-        let (_, y, _) = place(Slot::Auto, hidden, Some(3276), false, 900, 400, 80, 16);
+        let (_, y, _) = place(Slot::Auto, &info(hidden, false, false), 900, 400, 80, 16);
         // The resting island's top edge is below the screen.
         assert!(y + 400 - 80 >= 2160);
     }

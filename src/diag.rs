@@ -14,9 +14,13 @@ pub fn path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("island").join("island.log"))
 }
 
-/// Write a line to stderr and the log file.
+/// Write a line to stderr and the log file. (Tests only print: they must
+/// never write into the real log in your AppData.)
 pub fn log(message: &str) {
     eprintln!("island: {message}");
+    if cfg!(test) {
+        return;
+    }
     let Some(path) = path() else { return };
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
         let _ = std::fs::remove_file(&path);

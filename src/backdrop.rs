@@ -167,11 +167,9 @@ impl Backdrop {
     }
 
     /// Move/resize the backdrop and keep it directly below `above`.
+    /// (The caller only places it when it has a size, and hides it otherwise,
+    /// so its shown/hidden state stays in step.)
     pub fn place(&self, above: HWND, p: Placement, show: bool) {
-        if p.w <= 0 || p.h <= 0 {
-            self.hide();
-            return;
-        }
         unsafe {
             let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             if show {
