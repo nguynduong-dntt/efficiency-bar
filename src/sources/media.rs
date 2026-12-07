@@ -17,7 +17,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-use windows::Storage::Streams::DataReader;
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamWithContentType};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
 /// Album art is decoded once per track at this size (square, center-cropped).
@@ -274,7 +274,12 @@ fn read_timeline(s: &Session, playing: bool) -> Option<Timeline> {
 }
 
 fn load_art(props: &Properties) -> Option<(Art, Rgba)> {
-    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+    decode_stream(&props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?)
+}
+
+/// Read and decode an image stream (album art, app logos) into square art
+/// plus an accent color.
+pub fn decode_stream(stream: &IRandomAccessStreamWithContentType) -> Option<(Art, Rgba)> {
     let size = stream.Size().ok()?;
     if size == 0 || size > 16 * 1024 * 1024 {
         return None;

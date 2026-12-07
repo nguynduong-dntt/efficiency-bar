@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Embedded into island.exe by build.rs. The <msix> element ties the exe to the
+  sparse package in AppxManifest.xml (publisher, name and application id must
+  match). If the package isn't registered, Windows ignores it and Island runs
+  as a normal unpackaged app.
+-->
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="0.1.0.0" name="Island" type="win32" />
+  <msix xmlns="urn:schemas-microsoft-com:msix.v1"
+        publisher="CN=Island Dev"
+        packageName="Island.DynamicIsland"
+        applicationId="Island" />
+</assembly>

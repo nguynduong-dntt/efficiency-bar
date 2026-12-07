@@ -4,6 +4,7 @@
 
 use crate::island::state::{Action, Hud, MediaView, View};
 use crate::sources::media::Art;
+use crate::sources::notifications::Notice;
 use crate::theme::Palette;
 use crate::theme::color::{BLACK, Rgba};
 
@@ -199,7 +200,39 @@ pub fn layout(view: &View, w: f32, h: f32, p: &Palette) -> Vec<El> {
         View::Media(m) if m.compact => media_compact(m, &c, w, h),
         View::Media(m) => media_card(m, &c, w, h),
         View::Hud(hud) => hud_layout(hud, &c, w, h),
+        View::Notice(n) => notice_layout(n, &c, w, h),
     }
+}
+
+/// App icon, app name, title and one line of body. Clicking anywhere on it
+/// dismisses it (and brings the next queued one).
+fn notice_layout(n: &Notice, c: &Colors, w: f32, h: f32) -> Vec<El> {
+    let icon = 40.0;
+    let left = 14.0;
+    let tx = left + icon + 12.0;
+    let text_w = w - tx - 14.0;
+    let cy = h / 2.0;
+    let mut els = vec![
+        // An invisible full-size button: the whole banner is the click target.
+        El::Button {
+            rect: R { x: 0.0, y: 0.0, w, h },
+            fill: Rgba::rgb(0, 0, 0).with_alpha(0),
+            label: None,
+            glyph: None,
+            fg: c.fg,
+            action: Action::DismissNotice,
+        },
+        El::Image { rect: R { x: left, y: cy - icon / 2.0, w: icon, h: icon }, art: n.icon.clone(), radius: 8.0, placeholder: c.chip },
+    ];
+    if n.body.is_empty() {
+        els.push(clipped(tx, cy - 10.0, 12.0, 400, &n.app, c.dim, text_w));
+        els.push(clipped(tx, cy + 9.0, 15.0, 600, &n.title, c.fg, text_w));
+    } else {
+        els.push(clipped(tx, cy - 20.0, 12.0, 400, &n.app, c.dim, text_w));
+        els.push(clipped(tx, cy - 1.0, 15.0, 600, &n.title, c.fg, text_w));
+        els.push(clipped(tx, cy + 18.0, 13.0, 400, &n.body, c.dim, text_w));
+    }
+    els
 }
 
 /// Volume: speaker, level bar, number. Battery: icon, status, percentage.
@@ -514,6 +547,21 @@ mod tests {
         let hud = |charging, low| View::Hud(Hud::Battery { percent: 15, charging, low });
         assert_eq!(texts(&layout(&hud(true, false), 320.0, 36.0, &palette())), vec!["Charging", "15%"]);
         assert_eq!(texts(&layout(&hud(false, true), 320.0, 36.0, &palette())), vec!["Low battery", "15%"]);
+    }
+
+    #[test]
+    fn notice_is_one_dismiss_target_with_clipped_text() {
+        let (w, h) = size_for(Mode::Notice, 200.0, 36.0, false);
+        let n = Notice { app: "Google Chrome".into(), title: "New message".into(), body: "Hey!".into(), icon: None };
+        let els = layout(&View::Notice(n), w, h, &palette());
+        assert_eq!(hit(&els, w / 2.0, h / 2.0), Some(Action::DismissNotice));
+        assert_eq!(texts(&els), vec!["Google Chrome", "New message", "Hey!"]);
+        for el in &els {
+            if let El::Text { x, cy, size, max_w: Some(m), .. } = el {
+                assert!(x + m <= w, "text overflows the banner");
+                assert!(cy - size * 0.6 >= 0.0 && cy + size * 0.6 <= h, "text outside the banner vertically");
+            }
+        }
     }
 
     #[test]

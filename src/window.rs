@@ -15,6 +15,7 @@ use crate::island::state::{Action, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
 use crate::render::{self, IslandRect};
 use crate::sources::media::{self, MediaHandle, MediaInfo};
+use crate::sources::notifications::{self, Notice};
 use crate::sources::power::{self, PowerState};
 use crate::sources::volume;
 use crate::text::TextRenderer;
@@ -83,10 +84,15 @@ const ANIMATE_MS: u32 = 33;
 const WM_APP_MEDIA: u32 = WM_APP + 1;
 /// Posted by the Core Audio callback on every master volume/mute change.
 const WM_APP_VOLUME: u32 = WM_APP + 2;
+/// Posted by the notification worker when a new notification is queued.
+const WM_APP_NOTICE: u32 = WM_APP + 3;
 /// Debug builds only: show a battery HUD without a battery.
 /// WPARAM = percent, LPARAM bit 0 = charging, bit 1 = low.
 #[cfg(debug_assertions)]
 const WM_APP_DEBUG_BATTERY: u32 = WM_APP + 9;
+/// Debug builds only: show a sample notification (WPARAM picks which).
+#[cfg(debug_assertions)]
+const WM_APP_DEBUG_NOTICE: u32 = WM_APP + 10;
 
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 
@@ -191,6 +197,8 @@ struct App {
     /// Commands to, and updates from, the media worker thread.
     media: Option<MediaHandle>,
     media_rx: Option<Receiver<Option<MediaInfo>>>,
+    /// Incoming notifications (only when running as the packaged build).
+    notice_rx: Option<Receiver<Notice>>,
     /// Current tick interval (0 = stopped), to avoid re-arming needlessly.
     tick_ms: u32,
     /// Last known battery/charger state, to detect changes.
@@ -331,6 +339,7 @@ pub fn run(config: Config) -> Result<()> {
                 text,
                 media: None,
                 media_rx: None,
+                notice_rx: None,
                 tick_ms: 0,
                 power: PowerState::read(),
                 hovered: false,
@@ -359,6 +368,11 @@ pub fn run(config: Config) -> Result<()> {
         });
         // Volume changes arrive as WM_APP_VOLUME.
         volume::spawn(hwnd, WM_APP_VOLUME);
+        // Notifications (no-op unless running as the registered package).
+        let rx = notifications::spawn(move || {
+            let _ = PostMessageW(Some(HWND(hwnd_bits as *mut c_void)), WM_APP_NOTICE, WPARAM(0), LPARAM(0));
+        });
+        with_app(|a| a.notice_rx = Some(rx));
 
         for (id, key, name) in [
             (HOTKEY_ANCHOR, 'P', "Ctrl+Alt+P"),
@@ -916,6 +930,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             sync_tick(hwnd);
             LRESULT(0)
         }
+        WM_APP_NOTICE => {
+            with_app(|a| {
+                let now = Instant::now();
+                let incoming: Vec<Notice> = a.notice_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+                for n in incoming {
+                    a.island.push_notice(n, now);
+                }
+                a.retarget();
+                a.dirty = true;
+            });
+            sync_tick(hwnd);
+            LRESULT(0)
+        }
         WM_APP_VOLUME => {
             let (level, muted) = volume::decode(wparam, lparam);
             show_hud(hwnd, Hud::Volume { level, muted });
@@ -932,6 +959,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 show_hud(hwnd, Hud::Battery { percent: e.percent, charging: e.charging, low: e.low });
             }
             LRESULT(1)
+        }
+        #[cfg(debug_assertions)]
+        WM_APP_DEBUG_NOTICE => {
+            let samples = [
+                ("Google Chrome", "New message from Minh", "Are we still on for 7pm? · messenger.com"),
+                ("Discord", "#general", ""),
+            ];
+            let (app, title, body) = samples[wparam.0 % samples.len()];
+            with_app(|a| {
+                let n = Notice { app: app.into(), title: title.into(), body: body.into(), icon: None };
+                a.island.push_notice(n, Instant::now());
+                a.retarget();
+                a.dirty = true;
+            });
+            sync_tick(hwnd);
+            LRESULT(0)
         }
         #[cfg(debug_assertions)]
         WM_APP_DEBUG_BATTERY => {

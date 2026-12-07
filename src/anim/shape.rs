@@ -12,6 +12,8 @@ pub enum Mode {
     Compact,
     /// Large card with full controls.
     Expanded,
+    /// Wide, medium-height banner for an incoming notification.
+    Notice,
 }
 
 /// Extra size while the cursor is over a collapsed island.
@@ -23,6 +25,7 @@ pub fn size_for(mode: Mode, base_w: f32, base_h: f32, hovered: bool) -> (f32, f3
         Mode::Idle => (base_w, base_h),
         Mode::Compact => (base_w * 1.6, base_h),
         Mode::Expanded => ((base_w * 1.9).max(360.0), (base_h * 4.5).max(150.0)),
+        Mode::Notice => ((base_w * 1.9).max(360.0), (base_h * 2.2).max(72.0)),
     };
     if hovered && mode != Mode::Expanded {
         (w + HOVER_GROW.0, h + HOVER_GROW.1)
@@ -132,6 +135,15 @@ mod tests {
         assert!(idle.0 < compact.0 && compact.0 < expanded.0);
         assert_eq!(idle.1, compact.1);
         assert!(expanded.1 > compact.1);
+    }
+
+    #[test]
+    fn notice_is_between_compact_and_expanded() {
+        let compact = size_for(Mode::Compact, 200.0, 36.0, false);
+        let notice = size_for(Mode::Notice, 200.0, 36.0, false);
+        let expanded = size_for(Mode::Expanded, 200.0, 36.0, false);
+        assert!(compact.1 < notice.1 && notice.1 < expanded.1);
+        assert_eq!(notice.0, expanded.0);
     }
 
     #[test]

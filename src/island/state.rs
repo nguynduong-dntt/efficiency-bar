@@ -2,12 +2,15 @@
 //! compact view, whether it's expanded, and what view to draw.
 //! Pure and clock-free (every call takes `now`).
 //!
-//! Compact priority: "Time's up" > a volume/battery HUD (for a moment) >
-//! music playing (with a running timer shown alongside) > timer > music
-//! paused within the last 30 s > nothing.
+//! Priority while not expanded: "Time's up" > an incoming notification (5 s,
+//! queued one after another) > a volume/battery HUD (for a moment) > music
+//! playing (with a running timer shown alongside) > timer > music paused
+//! within the last 30 s > nothing.
 
 use crate::anim::shape::Mode;
 use crate::sources::media::{Art, MediaCommand, MediaInfo};
+use crate::sources::notifications::Notice;
+use std::collections::VecDeque;
 use crate::sources::timer::{Timer, format_clock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +20,10 @@ pub const ALERT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PAUSED_LINGER: Duration = Duration::from_secs(30);
 /// How long a volume or battery HUD stays after the last change.
 pub const HUD_TIME: Duration = Duration::from_millis(1600);
+/// How long each notification shows.
+pub const NOTICE_TIME: Duration = Duration::from_secs(5);
+/// Notifications waiting their turn; older extras are dropped.
+pub const NOTICE_QUEUE: usize = 3;
 
 /// A brief heads-up display.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,6 +51,8 @@ pub enum Action {
     /// Switch the expanded card between music and timer.
     FocusMedia,
     FocusTimer,
+    /// Close the notification showing (the next queued one follows).
+    DismissNotice,
 }
 
 /// The timer squeezed in beside music.
@@ -83,6 +92,7 @@ pub enum View {
     Done { compact: bool },
     Media(MediaView),
     Hud(Hud),
+    Notice(Notice),
 }
 
 impl View {
@@ -105,6 +115,8 @@ impl View {
             }
             // Level changes update in place; volume ↔ battery crossfades.
             (View::Hud(a), View::Hud(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+            // Each new notification crossfades in.
+            (View::Notice(a), View::Notice(b)) => a == b,
             _ => false,
         }
     }
@@ -133,6 +145,9 @@ pub struct Island {
     epoch: Instant,
     /// The current HUD and when it disappears.
     hud: Option<(Hud, Instant)>,
+    /// The notification showing (and until when), and those waiting.
+    notice: Option<(Notice, Instant)>,
+    notices: VecDeque<Notice>,
 }
 
 impl Island {
@@ -146,6 +161,32 @@ impl Island {
             focus: Focus::Media,
             epoch: now,
             hud: None,
+            notice: None,
+            notices: VecDeque::new(),
+        }
+    }
+
+    fn notice_at(&self, now: Instant) -> Option<&Notice> {
+        self.notice.as_ref().filter(|(_, until)| now < *until).map(|(n, _)| n)
+    }
+
+    /// Queue an incoming notification; it shows right away unless another is
+    /// showing or the island is expanded (then it waits its turn).
+    pub fn push_notice(&mut self, notice: Notice, now: Instant) {
+        self.notices.push_back(notice);
+        while self.notices.len() > NOTICE_QUEUE {
+            self.notices.pop_front();
+        }
+        if self.notice_at(now).is_none() {
+            self.next_notice(now);
+        }
+    }
+
+    /// Show the next queued notification (if the island is free for it).
+    fn next_notice(&mut self, now: Instant) {
+        self.notice = None;
+        if !self.expanded {
+            self.notice = self.notices.pop_front().map(|n| (n, now + NOTICE_TIME));
         }
     }
 
@@ -175,6 +216,8 @@ impl Island {
     pub fn mode(&self, now: Instant) -> Mode {
         if self.expanded {
             Mode::Expanded
+        } else if self.alert_since.is_none() && self.notice_at(now).is_some() {
+            Mode::Notice
         } else if self.alert_since.is_some()
             || self.hud_at(now).is_some()
             || self.timer.is_some()
@@ -230,6 +273,9 @@ impl Island {
     pub fn view(&self, now: Instant) -> View {
         if self.alert_since.is_some() {
             return View::Done { compact: !self.expanded };
+        }
+        if let (false, Some(n)) = (self.expanded, self.notice_at(now)) {
+            return View::Notice(n.clone());
         }
         if let (false, Some(hud)) = (self.expanded, self.hud_at(now)) {
             return View::Hud(hud);
@@ -295,6 +341,7 @@ impl Island {
             Action::MediaPrevious => return self.media.as_ref().map(|_| MediaCommand::Previous),
             Action::FocusMedia => self.focus = Focus::Media,
             Action::FocusTimer => self.focus = Focus::Timer,
+            Action::DismissNotice => self.next_notice(now),
         }
         None
     }
@@ -324,7 +371,12 @@ impl Island {
 
     /// Whether anything changes over time (so the clock must keep ticking).
     pub fn needs_tick(&self, now: Instant) -> bool {
-        self.timer.is_some() || self.alert_since.is_some() || self.music_live(now) || self.hud_at(now).is_some()
+        self.timer.is_some()
+            || self.alert_since.is_some()
+            || self.music_live(now)
+            || self.hud_at(now).is_some()
+            || self.notice.is_some()
+            || !self.notices.is_empty()
     }
 
     /// Whether something is animating continuously (waveform, progress bar),
@@ -336,6 +388,11 @@ impl Island {
     pub fn tick(&mut self, now: Instant) -> Option<Event> {
         if self.hud.is_some_and(|(_, until)| now >= until) {
             self.hud = None;
+        }
+        // Next notification once the current one is done (and the island free).
+        let expired = self.notice.as_ref().is_none_or(|(_, until)| now >= *until);
+        if expired && (self.notice.is_some() || !self.notices.is_empty()) {
+            self.next_notice(now);
         }
         if self.timer.as_ref().is_some_and(|t| t.finished(now)) {
             self.timer = None;
@@ -589,6 +646,66 @@ mod tests {
         let battery = Hud::Battery { percent: 80, charging: true, low: false };
         assert!(View::Hud(VOL).same_kind(&View::Hud(Hud::Volume { level: 0.9, muted: true })));
         assert!(!View::Hud(VOL).same_kind(&View::Hud(battery)));
+    }
+
+    fn notice(title: &str) -> Notice {
+        Notice { app: "Chrome".into(), title: title.into(), body: "body".into(), icon: None }
+    }
+
+    #[test]
+    fn notification_shows_then_returns_to_what_was_there() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.set_media(Some(song(true)), t0);
+        i.push_notice(notice("Hi"), t0);
+        assert_eq!((i.mode(t0), i.view(t0)), (Mode::Notice, View::Notice(notice("Hi"))));
+        let later = t0 + NOTICE_TIME;
+        i.tick(later);
+        assert!(is_media(&i.view(later), true));
+        assert!(!i.needs_tick(later) || i.music_live(later));
+    }
+
+    #[test]
+    fn notifications_queue_one_after_another() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        for t in ["a", "b", "c", "d", "e"] {
+            i.push_notice(notice(t), t0);
+        }
+        assert_eq!(i.view(t0), View::Notice(notice("a")));
+        // Only the newest NOTICE_QUEUE wait; the oldest extras were dropped.
+        i.handle(Action::DismissNotice, t0);
+        assert_eq!(i.view(t0), View::Notice(notice("c")));
+        let t1 = t0 + NOTICE_TIME;
+        i.tick(t1);
+        assert_eq!(i.view(t1), View::Notice(notice("d")));
+    }
+
+    #[test]
+    fn notification_waits_while_expanded() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.handle(Action::Expand, t0);
+        i.push_notice(notice("later"), t0);
+        assert_eq!(i.view(t0), View::Picker { media: false });
+        i.handle(Action::Collapse, t0 + secs(1));
+        i.tick(t0 + secs(1));
+        assert_eq!(i.view(t0 + secs(1)), View::Notice(notice("later")));
+    }
+
+    #[test]
+    fn notification_beats_hud_but_not_times_up() {
+        let t0 = Instant::now();
+        let mut i = Island::new(t0);
+        i.show_hud(VOL, t0);
+        i.push_notice(notice("n"), t0);
+        assert_eq!(i.view(t0), View::Notice(notice("n")));
+        let mut j = Island::new(t0);
+        j.handle(Action::StartTimer(1), t0);
+        j.tick(t0 + secs(1));
+        j.handle(Action::Collapse, t0 + secs(1));
+        j.push_notice(notice("n"), t0 + secs(1));
+        assert_eq!(j.view(t0 + secs(1)), View::Done { compact: true });
     }
 
     #[test]
