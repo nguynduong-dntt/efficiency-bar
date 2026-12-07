@@ -169,7 +169,8 @@ pub fn layout(v: &View) -> Layout {
         // ALL is top-center, top-left, top-right…: show left, center, right.
         let col = [1, 0, 2][col];
         let r = R { x: PAD + col as f32 * (bw + GAP), y: y + line as f32 * (BTN_H + GAP), w: bw, h: BTN_H };
-        els.push(button(&l, r, a.label(), c.anchor == a, Cmd::Anchor(a)));
+        // While docked the island sits in the taskbar, so no position is lit.
+        els.push(button(&l, r, a.label(), !c.taskbar && c.anchor == a, Cmd::Anchor(a)));
     }
 
     // Position takes two rows of buttons; everything below shifts down.
@@ -182,7 +183,7 @@ pub fn layout(v: &View) -> Layout {
 
     let y = row_at(&mut els, 5, "Taskbar");
     els.push(button(&l, R { x: PAD, y, w: 150.0, h: BTN_H }, "Dock in taskbar", c.taskbar, Cmd::ToggleDock));
-    let slots: Vec<(&str, bool, Cmd)> = Slot::ALL.iter().map(|&s| (s.label(), c.taskbar_slot == s, Cmd::Slot(s))).collect();
+    let slots: Vec<(&str, bool, Cmd)> = Slot::ALL.iter().map(|&s| (s.label(), c.taskbar && c.taskbar_slot == s, Cmd::Slot(s))).collect();
     segmented(&l, &mut els, PAD + 160.0, y, LEFT_W - 160.0, &slots);
 
     let y = row_at(&mut els, 6, "Monitor");

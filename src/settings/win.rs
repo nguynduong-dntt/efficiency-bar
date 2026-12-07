@@ -266,9 +266,16 @@ fn run(hwnd: HWND, cmd: Cmd) {
         Cmd::BlurOpacity(p) => island::change_config(|c| c.blur_opacity = p),
         Cmd::Corner(r) => island::change_config(|c| c.corner_radius = r as f32),
         Cmd::ToggleBorder => island::change_config(|c| c.border = !c.border),
-        Cmd::Anchor(a) => island::change_config(|c| c.anchor = a),
+        // Picking a position undocks; picking a taskbar spot docks.
+        Cmd::Anchor(a) => island::change_config(|c| {
+            c.anchor = a;
+            c.taskbar = false;
+        }),
         Cmd::ToggleDock => island::change_config(|c| c.taskbar = !c.taskbar),
-        Cmd::Slot(slot) => island::change_config(|c| c.taskbar_slot = slot),
+        Cmd::Slot(slot) => island::change_config(|c| {
+            c.taskbar_slot = slot;
+            c.taskbar = true;
+        }),
         Cmd::Monitor(m) => island::change_config(|c| c.monitor = m),
         Cmd::ToggleClock => island::change_config(|c| c.show_clock = !c.show_clock),
         Cmd::ToggleFullscreen => island::change_config(|c| c.hide_in_fullscreen = !c.hide_in_fullscreen),
