@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Register (or remove) Island's sparse package so it can read notifications.
+  Register (or remove) Efficiency Bar's sparse package so it can read notifications.
 
 .DESCRIPTION
   Links target\release\island.exe to the package identity in AppxManifest.xml.
@@ -23,8 +23,8 @@ $exeDir = Join-Path (Split-Path $here -Parent) 'target\release'
 $existing = Get-AppxPackage -Name 'Island.DynamicIsland'
 
 if ($Unregister) {
-    if ($existing) { Remove-AppxPackage $existing.PackageFullName; 'Island package removed.' }
-    else { 'Island package is not registered.' }
+    if ($existing) { Remove-AppxPackage $existing.PackageFullName; 'Efficiency Bar package removed.' }
+    else { 'Efficiency Bar package is not registered.' }
     return
 }
 
@@ -38,5 +38,5 @@ if (-not (Test-Path (Join-Path $exeDir 'island.exe'))) {
 
 if ($existing) { Remove-AppxPackage $existing.PackageFullName }
 Add-AppxPackage -Register (Join-Path $here 'AppxManifest.xml') -ExternalLocation $exeDir
-'Registered. Start Island with: cargo run --release'
-'The first time, Windows asks whether Island may access your notifications.'
+'Registered. Start Efficiency Bar with: cargo run --release'
+'The first time, Windows asks whether Efficiency Bar may access your notifications.'

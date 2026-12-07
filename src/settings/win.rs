@@ -18,7 +18,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::SHStrDupW;
+use windows::core::{PCWSTR, w};
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -67,13 +72,14 @@ pub fn open() {
             hInstance: instance,
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: LoadIconW(Some(instance), APP_ICON).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc); // fails harmlessly if already registered
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("Island settings"),
+            w!("Efficiency Bar settings"),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -93,8 +99,36 @@ pub fn open() {
         });
         size_and_center(hwnd);
         set_title_bar(hwnd);
+        use_own_taskbar_icon(hwnd, instance);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// The app icon: resource 1 in packaging/app.rc.
+const APP_ICON: PCWSTR = PCWSTR(1 as *const u16);
+
+/// Show the app icon on the window's taskbar button. Under the package
+/// identity the taskbar would look up the package logo instead, which Windows
+/// can't load for this sparse package (a blank tile). A window-level app id
+/// makes the taskbar use the window's own icons. Must run before it's shown.
+unsafe fn use_own_taskbar_icon(hwnd: HWND, instance: HINSTANCE) {
+    unsafe {
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let size = GetSystemMetrics(metric);
+            if let Ok(icon) = LoadImageW(Some(instance), APP_ICON, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else { return };
+        // PROPVARIANT frees its string when dropped, so it must own a COM copy.
+        let Ok(id) = SHStrDupW(w!("EfficiencyBar.Settings")) else { return };
+        let mut value = PROPVARIANT::default();
+        (*value.Anonymous.Anonymous).vt = VT_LPWSTR;
+        (*value.Anonymous.Anonymous).Anonymous.pwszVal = id;
+        if let Err(e) = store.SetValue(&PKEY_AppUserModel_ID, &value) {
+            crate::diag::log(&format!("settings: own taskbar icon unavailable: {e}"));
+        }
     }
 }
 

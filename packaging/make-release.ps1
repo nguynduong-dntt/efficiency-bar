@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build Island and package it as dist\Island-<version>-x64.zip.
+  Build Efficiency Bar and package it as dist\EfficiencyBar-<version>-x64.zip.
 
 .DESCRIPTION
   The zip holds island.exe, the package manifest and logos, install.ps1,
@@ -22,14 +22,16 @@ try {
     $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
-    $name = "Island-$version-x64"
+    $name = "EfficiencyBar-$version-x64"
     $out = Join-Path $root "dist\$name"
     if (Test-Path $out) { Remove-Item $out -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $out 'package') | Out-Null
 
     Copy-Item (Join-Path $TargetDir 'release\island.exe') $out
     Copy-Item packaging\AppxManifest.xml (Join-Path $out 'package')
-    Copy-Item packaging\assets (Join-Path $out 'package\assets') -Recurse
+    # Only the logos the package manifest uses (not the icon sources).
+    New-Item -ItemType Directory -Force (Join-Path $out 'package\assets') | Out-Null
+    Copy-Item packaging\assets\*Logo*.png (Join-Path $out 'package\assets')
     Copy-Item packaging\install.ps1, packaging\uninstall.ps1, README.md, LICENSE $out
 
     $zip = Join-Path $root "dist\$name.zip"

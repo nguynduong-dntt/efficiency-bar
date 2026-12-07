@@ -1,0 +1,29 @@
+// Resources compiled into island.exe by build.rs: the app icon (shown in
+// Explorer, the taskbar and Settings), the tray icon, and the name Task
+// Manager shows. Regenerate the icons with packaging\make-icons.ps1.
+
+1 ICON "assets\\app.ico"
+2 ICON "assets\\tray.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Efficiency Bar"
+      VALUE "ProductName", "Efficiency Bar"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "ProductVersion", "0.1.0"
+      VALUE "OriginalFilename", "island.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

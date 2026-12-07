@@ -1,5 +1,5 @@
-//! The notification-area (tray) icon and Island's menu, which also opens on
-//! right-clicking the island itself.
+//! The notification-area (tray) icon and Efficiency Bar's menu, which also
+//! opens on right-clicking the island itself.
 
 use crate::config::MonitorChoice;
 use crate::placement::Anchor;
@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::core::PCWSTR;
 
 const TRAY_ID: u32 = 1;
@@ -22,8 +23,8 @@ pub struct Tray {
     icon: HICON,
 }
 
-/// The island drawn small: a rounded pill with an orange dot, light on a dark
-/// taskbar and dark on a light one.
+/// Fallback when the exe has no icon resource (built without the Windows SDK):
+/// a rounded pill with an orange dot, light on a dark taskbar, dark on light.
 fn draw_icon(size: u32, dark_taskbar: bool) -> Option<Pixmap> {
     let mut pm = Pixmap::new(size, size)?;
     let s = size as f32;
@@ -74,9 +75,19 @@ fn make_icon(pm: &Pixmap) -> Option<HICON> {
     }
 }
 
+/// Resource id of the tray icon in packaging/app.rc.
+const TRAY_ICON_ID: u16 = 2;
+
 fn icon_for(dark_taskbar: bool) -> Option<HICON> {
-    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
-    make_icon(&draw_icon(size, dark_taskbar)?)
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let embedded = unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        LoadImageW(Some(module.into()), PCWSTR(TRAY_ICON_ID as usize as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+    };
+    match embedded {
+        Ok(handle) => Some(HICON(handle.0)),
+        Err(_) => make_icon(&draw_icon(size as u32, dark_taskbar)?),
+    }
 }
 
 fn notify_data(hwnd: HWND, message: u32, icon: HICON) -> NOTIFYICONDATAW {
@@ -89,7 +100,7 @@ fn notify_data(hwnd: HWND, message: u32, icon: HICON) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..Default::default()
     };
-    for (d, s) in nid.szTip.iter_mut().zip("Island".encode_utf16()) {
+    for (d, s) in nid.szTip.iter_mut().zip(crate::APP_NAME.encode_utf16()) {
         *d = s;
     }
     nid
@@ -230,7 +241,7 @@ pub fn show_menu(hwnd: HWND, state: &MenuState) -> Option<Command> {
         item(menu, ID_AUTOSTART, "Start with Windows", state.autostart);
         item(menu, ID_CONFIG, "Open settings file", false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        item(menu, ID_QUIT, "Quit Island", false);
+        item(menu, ID_QUIT, &format!("Quit {}", crate::APP_NAME), false);
 
         // Required so the menu closes when you click elsewhere.
         let _ = SetForegroundWindow(hwnd);

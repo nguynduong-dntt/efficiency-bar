@@ -133,7 +133,7 @@ pub fn layout(v: &View) -> Layout {
         on_accent: v.accent.best_text(),
     };
     let c = &v.cfg;
-    let mut els = vec![text(PAD, 34.0, 22.0, 600, "Island settings", l.fg, Align::Left)];
+    let mut els = vec![text(PAD, 34.0, 22.0, 600, "Efficiency Bar settings", l.fg, Align::Left)];
     // Setting `i` in the left column: its label, then the y of its controls.
     let row = |els: &mut Vec<El>, i: usize, label: &str| {
         let y = TOP + i as f32 * ROW_STEP;

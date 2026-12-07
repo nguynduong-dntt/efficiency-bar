@@ -1,11 +1,11 @@
 # Notifications setup (one time)
 
 Windows only lets an app read other apps' notifications if it has a
-**package identity** and you've **allowed notification access**. Island gets
+**package identity** and you've **allowed notification access**. Efficiency Bar gets
 that identity from a *sparse package*: a small manifest registered against
 the `island.exe` you build, in place. Nothing is installed or copied.
 
-Without this setup Island works normally; only notifications are off.
+Without this setup Efficiency Bar works normally; only notifications are off.
 
 ## Steps
 
@@ -16,8 +16,8 @@ Without this setup Island works normally; only notifications are off.
    cargo build --release
    .\packaging\register.ps1
    ```
-3. **Start Island**: `cargo run --release`. The first time, Windows asks
-   whether Island may access your notifications. Choose **Allow**.
+3. **Start Efficiency Bar**: `cargo run --release`. The first time, Windows asks
+   whether Efficiency Bar may access your notifications. Choose **Allow**.
 
 You can change your answer later in Settings → Privacy & security →
 Notifications → *Allow apps to access your notifications*.
@@ -26,9 +26,9 @@ Notifications → *Allow apps to access your notifications*.
 
 - **Avoid double pop-ups:** in Settings → System → Notifications, turn off
   *Show notification banners* for an app (e.g. Chrome). Its notifications
-  still reach the notification center, and therefore Island, but Windows no
+  still reach the notification center, and therefore Efficiency Bar, but Windows no
   longer shows its own banner.
-- **Browser notifications** reach Island when the browser uses Windows'
+- **Browser notifications** reach Efficiency Bar when the browser uses Windows'
   native notifications (the default in Chrome and Edge).
 - The registration points at `target\release`. Rebuilding is fine; moving the
   project folder means running `register.ps1` again.

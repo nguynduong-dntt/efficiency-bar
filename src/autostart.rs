@@ -9,7 +9,9 @@ use windows::Win32::System::Registry::{
 use windows::core::PCWSTR;
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const NAME: &str = "Island";
+const NAME: &str = crate::APP_NAME;
+/// The entry's name before the app was renamed; cleaned up on the next change.
+const OLD_NAME: &str = "Island";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -22,7 +24,11 @@ fn command() -> Option<String> {
 }
 
 pub fn enabled() -> bool {
-    let (key, name) = (wide(RUN), wide(NAME));
+    has_value(NAME) || has_value(OLD_NAME)
+}
+
+fn has_value(name: &str) -> bool {
+    let (key, name) = (wide(RUN), wide(name));
     let mut size = 0u32;
     let status = unsafe {
         RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, None, Some(&mut size))
@@ -31,7 +37,10 @@ pub fn enabled() -> bool {
 }
 
 pub fn set(on: bool) {
-    let (key, name) = (wide(RUN), wide(NAME));
+    let (key, name, old) = (wide(RUN), wide(NAME), wide(OLD_NAME));
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(old.as_ptr()));
+    }
     let status = unsafe {
         if on {
             let Some(cmd) = command() else { return };

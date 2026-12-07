@@ -23,6 +23,9 @@ mod ui;
 mod watch;
 mod window;
 
+/// The name shown to people (tray, menus, Settings, Start with Windows).
+pub const APP_NAME: &str = "Efficiency Bar";
+
 fn main() {
     let config = config::load();
     if let Some(path) = config::path() {

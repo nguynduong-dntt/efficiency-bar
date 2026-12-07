@@ -349,7 +349,7 @@ pub fn run(config: Config) -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class,
-            w!("Island"),
+            w!("Efficiency Bar"),
             WS_POPUP,
             0,
             0,

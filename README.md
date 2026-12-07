@@ -1,10 +1,10 @@
-# Island
+# Efficiency Bar
 
 A small, animated status pill for Windows 11, written in Rust. It floats at the
 top of your screen (or sits in the taskbar), stretches open to show what's
 happening, and shrinks back when it's done.
 
-Inspired by the iPhone's Dynamic Island. Island is an independent project and
+Inspired by the iPhone's Dynamic Island. Efficiency Bar is an independent project and
 is not affiliated with or endorsed by Apple.
 
 ## What it shows
@@ -32,7 +32,7 @@ Open **Settings** from the tray icon (or run `island --settings`):
   clock, start with Windows.
 
 Every setting lives in `%APPDATA%\island\config.toml`. You can edit that file
-by hand too (tray → *Open settings file*); Island applies changes as soon as you
+by hand too (tray → *Open settings file*); Efficiency Bar applies changes as soon as you
 save.
 
 ### Shortcuts
@@ -47,13 +47,13 @@ save.
 
 Requires Windows 11 (Windows 10 2004 or later may work) on a 64-bit PC.
 
-1. Download `Island-<version>-x64.zip` from the
+1. Download `EfficiencyBar-<version>-x64.zip` from the
    [Releases](../../releases) page and extract it.
 2. In the extracted folder, open PowerShell and run:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
-   This copies Island to `%LOCALAPPDATA%\Programs\Island`, adds it to the
+   This copies Efficiency Bar to `%LOCALAPPDATA%\Programs\Efficiency Bar`, adds it to the
    Start menu and starts it. No admin rights needed.
 3. Windows may show a SmartScreen warning the first time, because this preview
    isn't code-signed yet. Choose *More info → Run anyway*.
@@ -64,19 +64,19 @@ Windows only lets an app read notifications when it has a *package identity*.
 This preview registers that identity unsigned, which Windows allows only with
 **Developer Mode** on: *Settings → System → For developers → Developer Mode*.
 
-Turn it on **before** running `install.ps1`. The first time Island starts,
+Turn it on **before** running `install.ps1`. The first time Efficiency Bar starts,
 Windows asks whether it may access your notifications; choose **Allow**.
 Without Developer Mode everything else works; only notifications are off.
 A signed release that drops this requirement is planned.
 
 **Tip:** to avoid two pop-ups per notification, turn off *Show notification
 banners* for that app in *Settings → System → Notifications*. Its
-notifications still reach Island.
+notifications still reach Efficiency Bar.
 
 ### Uninstall
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Island\uninstall.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Efficiency Bar\uninstall.ps1"
 ```
 
 Your settings in `%APPDATA%\island` are kept; add `-RemoveSettings` to delete
@@ -84,7 +84,7 @@ them too.
 
 ## Privacy
 
-Island runs entirely on your PC. It makes no network connections and collects
+Efficiency Bar runs entirely on your PC. It makes no network connections and collects
 nothing. Notifications and media info are read only to be displayed.
 
 ## Build from source
