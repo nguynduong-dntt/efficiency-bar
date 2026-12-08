@@ -18,7 +18,7 @@ use crate::{autostart, clock, diag, fullscreen, open, settings, watch};
 use crate::alarms;
 use crate::island::state::{Action, Effect, Event, Hud, Island, View};
 use crate::placement::{self, Anchor, Rect};
-use crate::render::{self, IslandRect};
+use crate::render::{self, IslandRect, PxRect};
 use crate::sources::media::{self, MediaHandle, MediaInfo};
 use crate::sources::notifications::{self, Notice};
 use crate::sources::power::{self, PowerState};
@@ -33,7 +33,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
-use tiny_skia::Pixmap;
+use tiny_skia::{Mask, Pixmap};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
@@ -244,6 +244,10 @@ struct App {
     shape: IslandShape,
     layout: Option<Layout>,
     pixmap: Option<Pixmap>,
+    /// The canvas area the island covered last frame (None: redraw it all).
+    drawn: Option<PxRect>,
+    /// The clip mask for the island's current shape, kept while it holds still.
+    mask: Option<(MaskKey, Option<Mask>)>,
     surface: Option<Surface>,
     /// A frame must be presented even if nothing is moving (e.g. after relayout).
     dirty: bool,
@@ -410,6 +414,8 @@ pub fn run(config: Config) -> Result<()> {
                 shape,
                 layout: None,
                 pixmap: None,
+                drawn: None,
+                mask: None,
                 surface: None,
                 dirty: true,
                 last_tick: None,
@@ -667,6 +673,8 @@ fn relayout() -> Result<()> {
         if let Some(s) = surface {
             a.surface = Some(s);
             a.pixmap = Pixmap::new(cw as u32, ch as u32);
+            a.drawn = None;
+            a.mask = None;
         }
         a.pending_relayout = false;
         a.retarget();
@@ -963,6 +971,9 @@ fn reassert_topmost() {
     }
 }
 
+/// Identifies an island shape (x, y, w, h, radius as bits) for the mask cache.
+type MaskKey = [u32; 5];
+
 /// Advance the springs, draw, and present one frame.
 fn frame() -> Result<()> {
     let job = with_app(|app| {
@@ -1051,13 +1062,24 @@ fn frame() -> Result<()> {
         };
         let radius = radius_dip * s;
         let pixmap = app.pixmap.as_mut()?;
-        render::draw_frame(pixmap, rect, radius, &app.palette, s);
-        let mask = render::island_mask(pixmap, rect, radius);
+        // Redraw only where the island is now and where it was last frame;
+        // the rest of the canvas is already transparent.
+        let (pw, ph) = (pixmap.width(), pixmap.height());
+        let now_area = PxRect::around(rect, pw, ph);
+        let area = app.drawn.map_or(PxRect::full(pw, ph), |was| was.union(now_area));
+        app.drawn = Some(now_area);
+        render::clear(pixmap, area);
+        render::draw_island(pixmap, rect, radius, &app.palette, s);
+        let key = [rect.x, rect.y, rect.w, rect.h, radius].map(f32::to_bits);
+        if app.mask.as_ref().is_none_or(|(k, _)| *k != key) {
+            app.mask = Some((key, render::island_mask(pixmap, rect, radius)));
+        }
+        let mask = app.mask.as_ref().and_then(|(_, m)| m.as_ref());
         if let Some(old) = old_view {
             let old_content = ui::layout(&old, wd, hd, &app.palette);
-            render::draw_content(pixmap, mask.as_ref(), &mut app.text, &old_content, rect, s, old_alpha);
+            render::draw_content(pixmap, mask, &mut app.text, &old_content, rect, s, old_alpha);
         }
-        render::draw_content(pixmap, mask.as_ref(), &mut app.text, &content, rect, s, new_alpha);
+        render::draw_content(pixmap, mask, &mut app.text, &content, rect, s, new_alpha);
         app.content = content;
         app.content_rect = Some((rect, s));
         // The window follows the slide offset (whole pixels), carrying the island.
@@ -1065,7 +1087,8 @@ fn frame() -> Result<()> {
         let (win_x, win_y) = (layout.x + dx as i32, layout.y + dy as i32);
         app.island_origin = Some((win_x as f32 + rect.x, win_y as f32 + rect.y));
         let surface = app.surface.as_mut()?;
-        render::to_bgra(pixmap, surface.pixels());
+        render::to_bgra_area(pixmap, surface.pixels(), area);
+        let dirty = (area != PxRect::full(pw, ph)).then_some(RECT { left: area.x0, top: area.y0, right: area.x1, bottom: area.y1 });
 
         // Keep the acrylic backdrop tucked inside the island's edge, deep
         // enough that DWM's rounded corners stay within the island's curve.
@@ -1101,11 +1124,11 @@ fn frame() -> Result<()> {
             }
             _ => BackdropOp::Nothing,
         };
-        Some((app.hwnd, surface.dc, layout, op, (win_x, win_y)))
+        Some((app.hwnd, surface.dc, layout, op, (win_x, win_y), dirty))
     })
     .flatten();
 
-    let Some((hwnd, dc, layout, op, (win_x, win_y))) = job else {
+    let Some((hwnd, dc, layout, op, (win_x, win_y), dirty)) = job else {
         return Ok(());
     };
     match op {
@@ -1119,19 +1142,21 @@ fn frame() -> Result<()> {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    unsafe {
-        UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&POINT { x: win_x, y: win_y }),
-            Some(&SIZE { cx: layout.w, cy: layout.h }),
-            Some(dc),
-            Some(&POINT { x: 0, y: 0 }),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        )
-    }
+    let (dst, size, src) = (POINT { x: win_x, y: win_y }, SIZE { cx: layout.w, cy: layout.h }, POINT { x: 0, y: 0 });
+    let info = UPDATELAYEREDWINDOWINFO {
+        cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+        hdcDst: HDC::default(),
+        pptDst: &dst,
+        psize: &size,
+        hdcSrc: dc,
+        pptSrc: &src,
+        crKey: COLORREF(0),
+        pblend: &blend,
+        dwFlags: ULW_ALPHA,
+        // Only the changed part of the canvas needs to reach the screen.
+        prcDirty: dirty.as_ref().map_or(std::ptr::null(), |r| r as *const RECT),
+    };
+    unsafe { UpdateLayeredWindowIndirect(hwnd, &info).ok() }
 }
 
 fn report(result: Result<()>) {

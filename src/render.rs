@@ -1,12 +1,15 @@
 //! CPU rendering of the island with tiny-skia.
 
 use crate::sources::media::Art;
+use std::cell::RefCell;
+use std::sync::Arc;
 use crate::text::TextRenderer;
 use crate::theme::Palette;
 use crate::theme::color::Rgba;
 use crate::ui::{Align, El, Glyph};
 use tiny_skia::{
-    FillRule, FilterQuality, LineCap, Mask, Paint, Path, PathBuilder, Pattern, Pixmap, SpreadMode, Stroke, Transform,
+    FillRule, FilterQuality, LineCap, Mask, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, SpreadMode, Stroke,
+    Transform,
 };
 
 fn set_rgba(paint: &mut Paint, c: Rgba) {
@@ -43,9 +46,65 @@ pub struct IslandRect {
 }
 
 /// Clear the canvas and draw the island in the given theme colors.
-/// `radius` is in physical pixels; `scale` is DPI / 96.
+/// `radius` is in physical pixels; `scale` is DPI / 96. (The app redraws
+/// just the changed area: `clear` plus `draw_island`.)
+#[cfg(test)]
 pub fn draw_frame(pm: &mut Pixmap, r: IslandRect, radius: f32, palette: &Palette, scale: f32) {
     pm.fill(tiny_skia::Color::TRANSPARENT);
+    draw_island(pm, r, radius, palette, scale);
+}
+
+/// Whole-pixel area of the canvas, `x0..x1` by `y0..y1`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PxRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl PxRect {
+    /// The whole canvas.
+    pub fn full(w: u32, h: u32) -> PxRect {
+        PxRect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 }
+    }
+
+    /// The pixels the island at `r` can touch (anti-aliased edges included),
+    /// within a `w` by `h` canvas.
+    pub fn around(r: IslandRect, w: u32, h: u32) -> PxRect {
+        PxRect {
+            x0: ((r.x - 2.0).floor() as i32).max(0),
+            y0: ((r.y - 2.0).floor() as i32).max(0),
+            x1: ((r.x + r.w + 2.0).ceil() as i32).min(w as i32),
+            y1: ((r.y + r.h + 2.0).ceil() as i32).min(h as i32),
+        }
+    }
+
+    pub fn union(self, o: PxRect) -> PxRect {
+        PxRect { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+}
+
+/// Make `area` of the canvas fully transparent.
+pub fn clear(pm: &mut Pixmap, area: PxRect) {
+    if area.is_empty() {
+        return;
+    }
+    let stride = pm.width() as usize * 4;
+    let (x0, x1) = (area.x0 as usize * 4, area.x1 as usize * 4);
+    let data = pm.data_mut();
+    for y in area.y0..area.y1 {
+        let row = y as usize * stride;
+        data[row + x0..row + x1].fill(0);
+    }
+}
+
+/// The island's fill and border, over whatever is already in the canvas.
+pub fn draw_island(pm: &mut Pixmap, r: IslandRect, radius: f32, palette: &Palette, scale: f32) {
     if r.w < 1.0 || r.h < 1.0 {
         return;
     }
@@ -127,20 +186,31 @@ pub fn draw_content(
                 let Some(tile) = rounded_rect(rect.x, rect.y, rect.w, rect.h, *radius) else { continue };
                 match art {
                     Some(Art(img)) => {
-                        // Map the art's pixels onto the tile (in DIPs; `to_px` scales both).
-                        let fit = Transform::from_row(
-                            rect.w / img.width() as f32,
-                            0.0,
-                            0.0,
-                            rect.h / img.height() as f32,
-                            rect.x,
-                            rect.y,
-                        );
-                        let mut art_paint = Paint::default();
-                        art_paint.anti_alias = true;
-                        art_paint.shader =
-                            Pattern::new(Pixmap::as_ref(img), SpreadMode::Pad, FilterQuality::Bicubic, alpha.min(1.0), fit);
-                        pm.fill_path(&tile, &art_paint, FillRule::Winding, to_px, mask);
+                        // The picture pre-scaled to the tile's size in pixels:
+                        // resampling the full-size image every frame was the
+                        // most expensive part of drawing the island.
+                        let (tw, th) = ((rect.w * scale).round().max(1.0) as u32, (rect.h * scale).round().max(1.0) as u32);
+                        with_scaled(img, tw, th, |small| {
+                            // Map its pixels onto the tile (in DIPs; `to_px` scales both).
+                            let fit = Transform::from_row(
+                                rect.w / small.width() as f32,
+                                0.0,
+                                0.0,
+                                rect.h / small.height() as f32,
+                                rect.x,
+                                rect.y,
+                            );
+                            let mut art_paint = Paint::default();
+                            art_paint.anti_alias = true;
+                            art_paint.shader = Pattern::new(
+                                small.as_ref(),
+                                SpreadMode::Pad,
+                                FilterQuality::Bilinear,
+                                alpha.min(1.0),
+                                fit,
+                            );
+                            pm.fill_path(&tile, &art_paint, FillRule::Winding, to_px, mask);
+                        });
                     }
                     None => {
                         set_rgba(&mut paint, fade(*placeholder));
@@ -228,6 +298,41 @@ pub fn draw_content(
             }
         }
     }
+}
+
+/// Pictures (album art, app icons) already scaled to the size they're shown
+/// at, newest last. Shared across frames; only a few are on screen at once.
+struct Scaled {
+    src: Arc<Pixmap>,
+    small: Pixmap,
+}
+
+const SCALED_MAX: usize = 8;
+
+thread_local! {
+    static SCALED: RefCell<Vec<Scaled>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with `img` scaled to `w` by `h` pixels (made once, then reused).
+fn with_scaled(img: &Arc<Pixmap>, w: u32, h: u32, f: impl FnOnce(&Pixmap)) {
+    SCALED.with_borrow_mut(|cache| {
+        let hit = cache.iter().position(|s| Arc::ptr_eq(&s.src, img) && s.small.width() == w && s.small.height() == h);
+        let i = match hit {
+            Some(i) => i,
+            None => {
+                let Some(mut small) = Pixmap::new(w, h) else { return };
+                let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
+                let fit = Transform::from_scale(w as f32 / img.width() as f32, h as f32 / img.height() as f32);
+                small.draw_pixmap(0, 0, img.as_ref().as_ref(), &paint, fit, None);
+                if cache.len() >= SCALED_MAX {
+                    cache.remove(0);
+                }
+                cache.push(Scaled { src: img.clone(), small });
+                cache.len() - 1
+            }
+        };
+        f(&cache[i].small);
+    });
 }
 
 /// A DIP rect on the island/window at `r` → whole canvas pixels (x0, y0, x1, y1).
@@ -427,6 +532,26 @@ pub fn to_bgra(pm: &Pixmap, out: &mut [u8]) {
     }
 }
 
+/// `to_bgra` for just `area` of the canvas (`out` is the whole canvas).
+pub fn to_bgra_area(pm: &Pixmap, out: &mut [u8], area: PxRect) {
+    if area.is_empty() {
+        return;
+    }
+    let stride = pm.width() as usize * 4;
+    let (x0, x1) = (area.x0 as usize * 4, area.x1 as usize * 4);
+    let src = pm.data();
+    for y in area.y0..area.y1 {
+        let row = y as usize * stride;
+        to_bgra_row(&src[row + x0..row + x1], &mut out[row + x0..row + x1]);
+    }
+}
+
+fn to_bgra_row(src: &[u8], dst: &mut [u8]) {
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +608,35 @@ mod tests {
         let mut out = [0u8; 4];
         to_bgra(&pm, &mut out);
         assert_eq!(out, [30, 20, 10, 255]);
+    }
+
+    /// Redrawing only the old and new island areas must give the same pixels
+    /// as redrawing the whole canvas.
+    #[test]
+    fn partial_redraw_matches_full_redraw() {
+        let p = opaque(true);
+        let (big, small) =
+            (IslandRect { x: 20.0, y: 4.0, w: 250.0, h: 80.0 }, IslandRect { x: 100.5, y: 4.0, w: 90.3, h: 30.0 });
+        let mut full = Pixmap::new(300, 100).unwrap();
+        draw_frame(&mut full, big, 8.0, &p, 1.0);
+        draw_frame(&mut full, small, 8.0, &p, 1.0);
+
+        let mut part = Pixmap::new(300, 100).unwrap();
+        draw_frame(&mut part, big, 8.0, &p, 1.0);
+        clear(&mut part, PxRect::around(small, 300, 100).union(PxRect::around(big, 300, 100)));
+        draw_island(&mut part, small, 8.0, &p, 1.0);
+        assert!(full.data() == part.data());
+
+        let (mut a, mut b) = (vec![0u8; 300 * 100 * 4], vec![0u8; 300 * 100 * 4]);
+        to_bgra(&full, &mut a);
+        to_bgra_area(&part, &mut b, PxRect::full(300, 100));
+        assert!(a == b);
+    }
+
+    #[test]
+    fn area_around_stays_inside_the_canvas() {
+        let r = PxRect::around(IslandRect { x: 0.5, y: 0.0, w: 300.0, h: 100.0 }, 300, 100);
+        assert_eq!(r, PxRect { x0: 0, y0: 0, x1: 300, y1: 100 });
+        assert!(PxRect { x0: 5, y0: 5, x1: 5, y1: 9 }.is_empty());
     }
 }

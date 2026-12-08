@@ -8,6 +8,9 @@ use tiny_skia::{Mask, Pixmap};
 
 /// Fitted (truncated) strings remembered between frames.
 const FIT_CACHE_MAX: usize = 256;
+/// Shaped lines remembered between frames (shaping is the costly part of
+/// drawing text, and the island redraws the same few lines every frame).
+const SHAPED_CACHE_MAX: usize = 128;
 
 /// Windows 11's display face; cosmic-text falls back for missing glyphs.
 const FAMILY: &str = "Segoe UI Variable Display";
@@ -19,12 +22,14 @@ pub struct TextRenderer {
     cache: SwashCache,
     /// (text, size bits, weight, max width bits) → fitted text.
     fitted: HashMap<(String, u32, u16, u32), String>,
+    /// (text, size bits, weight) → the shaped line and its width.
+    shaped: HashMap<(String, u32, u16), (Buffer, f32)>,
 }
 
 impl TextRenderer {
     /// Loads the system font database (takes a moment; do it once).
     pub fn new() -> TextRenderer {
-        TextRenderer { fonts: FontSystem::new(), cache: SwashCache::new(), fitted: HashMap::new() }
+        TextRenderer { fonts: FontSystem::new(), cache: SwashCache::new(), fitted: HashMap::new(), shaped: HashMap::new() }
     }
 
     /// `text`, shortened with "…" if needed to fit within `max_w` pixels.
@@ -87,8 +92,17 @@ impl TextRenderer {
         if text.is_empty() || color.a == 0 {
             return;
         }
-        let buffer = self.shape(text, size, weight);
-        let left = (x - Self::width(&buffer) * x_align).round() as i32;
+        let key = (text.to_string(), size.to_bits(), weight);
+        if !self.shaped.contains_key(&key) {
+            if self.shaped.len() >= SHAPED_CACHE_MAX {
+                self.shaped.clear();
+            }
+            let buffer = self.shape(text, size, weight);
+            let width = Self::width(&buffer);
+            self.shaped.insert(key.clone(), (buffer, width));
+        }
+        let (buffer, width) = &self.shaped[&key];
+        let left = (x - width * x_align).round() as i32;
         let top = (cy - size * LINE / 2.0).round() as i32;
 
         let (pw, ph) = (pm.width() as i32, pm.height() as i32);
