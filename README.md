@@ -7,8 +7,6 @@ happening, and shrinks back when it's done.
 Inspired by the iPhone's Dynamic Island and Samsung's Now Bar. Efficiency Bar is an independent project and
 is not affiliated with or endorsed by Apple.
 
-<img width="868" height="380" alt="image" src="https://github.com/user-attachments/assets/d1ea3f61-b7d0-4d54-af6b-2b9879e04008" />
-
 ## What it shows
 
 - **Now playing**: title, artist and cover art from any app that reports media
