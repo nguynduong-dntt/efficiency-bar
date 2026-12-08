@@ -6,7 +6,8 @@ happening, and shrinks back when it's done.
 
 Inspired by the iPhone's Dynamic Island and Samsung's Now Bar. Efficiency Bar is an independent project and
 is not affiliated with or endorsed by Apple.
-<img width="868" height="380" alt="image" src="https://github.com/user-attachments/assets/de4b001a-4b15-4952-9178-06b40e448ae7" />
+
+<img width="868" height="380" alt="image" src="https://github.com/user-attachments/assets/d1ea3f61-b7d0-4d54-af6b-2b9879e04008" />
 
 ## What it shows
 
