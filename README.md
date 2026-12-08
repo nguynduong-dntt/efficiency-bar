@@ -77,7 +77,7 @@ this preview isn't code-signed yet. If you see it anyway, choose
 
 Windows only lets an app read notifications when it has a *package identity*.
 This preview registers that identity unsigned, which Windows allows only with
-**Developer Mode** on: *Settings → System → For developers → Developer Mode*.
+**Developer Mode** on: *Settings → System → Advanced → For developers → Developer Mode*.
 
 Turn it on **before** running `install.ps1`. The first time Efficiency Bar starts,
 Windows asks whether it may access your notifications; choose **Allow**.
