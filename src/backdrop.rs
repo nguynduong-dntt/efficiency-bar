@@ -3,11 +3,13 @@
 //! `SetWindowCompositionAttribute`.
 //!
 //! A layered window (which the content window must be, for per-pixel alpha)
-//! can't host a DWM backdrop itself, hence the split. DWM ignores window
-//! regions when drawing acrylic, so the corners are rounded by DWM itself
-//! (Windows 11's corner preference, 8 px or 4 px) and the backdrop is inset
-//! far enough that its corners stay inside the island's own curve. The content
-//! window fully covers it, so it never takes clicks.
+//! can't host a DWM backdrop itself, hence the split. On Windows 11, DWM
+//! ignores window regions when drawing acrylic, so the corners are rounded by
+//! DWM itself (the corner preference, 8 px or 4 px) and the backdrop is inset
+//! far enough that its corners stay inside the island's own curve. Windows 10
+//! has no corner preference but does clip acrylic to a window region, so there
+//! the backdrop gets a rounded region matching the island's curve instead.
+//! The content window fully covers it, so it never takes clicks.
 
 use crate::theme::color::Rgba;
 use windows::Win32::Foundation::*;
@@ -72,6 +74,14 @@ extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
 #[derive(Debug, Clone, Copy)]
 pub struct Backdrop {
     hwnd: HWND,
+    /// DWM rounds the corners (Windows 11); otherwise a window region does.
+    dwm_rounds: bool,
+}
+
+thread_local! {
+    /// The rounded region last applied (width, height, radius), to skip
+    /// rebuilding it while the island holds still.
+    static REGION: std::cell::Cell<Option<(i32, i32, i32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The backdrop's on-screen rectangle, in physical pixels.
@@ -81,6 +91,8 @@ pub struct Placement {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// Corner radius in pixels, used where DWM can't round the corners.
+    pub radius: i32,
 }
 
 impl Backdrop {
@@ -114,17 +126,24 @@ impl Backdrop {
                 None,
             )?;
 
-            let backdrop = Backdrop { hwnd };
-            backdrop.set_corners(radius);
+            let mut backdrop = Backdrop { hwnd, dwm_rounds: false };
+            backdrop.dwm_rounds = backdrop.set_corners(radius);
             let none = DWMWA_COLOR_NONE;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const u32 as *const _, size_of::<u32>() as u32);
             Ok(backdrop)
         }
     }
 
+    /// Whether DWM rounds the corners (Windows 11). If not, `place` clips the
+    /// backdrop to a rounded region, so it can follow the island's own curve.
+    pub fn dwm_rounds(&self) -> bool {
+        self.dwm_rounds
+    }
+
     /// Let DWM round the corners smoothly (Windows 11): small corners for a
-    /// tight `radius` (DIPs), standard ones otherwise.
-    pub fn set_corners(&self, radius: f32) {
+    /// tight `radius` (DIPs), standard ones otherwise. False where Windows
+    /// can't (Windows 10).
+    pub fn set_corners(&self, radius: f32) -> bool {
         let corners = if dwm_corner_radius(radius) < 8.0 { DWMWCP_ROUNDSMALL } else { DWMWCP_ROUND };
         let result = unsafe {
             DwmSetWindowAttribute(
@@ -134,8 +153,12 @@ impl Backdrop {
                 size_of::<u32>() as u32,
             )
         };
-        if let Err(e) = result {
-            eprintln!("island: rounded blur corners unavailable (Windows 10?): {e}");
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("island: DWM can't round the blur's corners (Windows 10?), using a region: {e}");
+                false
+            }
         }
     }
 
@@ -176,7 +199,28 @@ impl Backdrop {
                 flags |= SWP_SHOWWINDOW;
             }
             let _ = SetWindowPos(self.hwnd, Some(above), p.x, p.y, p.w, p.h, flags);
+            if !self.dwm_rounds {
+                self.set_region(p.w, p.h, p.radius);
+            }
         }
+    }
+
+    /// Clip the backdrop to a rounded rectangle (Windows 10's acrylic follows it).
+    fn set_region(&self, w: i32, h: i32, radius: i32) {
+        if REGION.get() == Some((w, h, radius)) {
+            return;
+        }
+        unsafe {
+            // CreateRoundRectRgn's right/bottom edges are exclusive and its
+            // corner size is the ellipse's diameter.
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 2 * radius, 2 * radius);
+            // On success the window owns the region; on failure free it.
+            if SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
+                let _ = DeleteObject(rgn.into());
+                return;
+            }
+        }
+        REGION.set(Some((w, h, radius)));
     }
 
     /// Keep the backdrop directly below `above` without moving it.

@@ -84,7 +84,7 @@ const ZORDER_RECHECK_MS: u32 = 150;
 
 /// With an auto-hiding taskbar, check whether it's shown this often.
 const DOCK_POLL_TIMER: usize = 4;
-const DOCK_POLL_MS: u32 = 250;
+const DOCK_POLL_MS: u32 = 100;
 
 /// The taskbar we're docked to (for filtering its move events).
 static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -274,6 +274,9 @@ struct App {
     last_alarm_minute: Option<(u8, u8)>,
     /// Polling an auto-hiding taskbar's position.
     dock_polling: bool,
+    /// The next relayout follows an auto-hiding taskbar: appear at the new
+    /// place instead of gliding across the screen.
+    pop_next: bool,
     /// A dock/undock was put off while the island was in use.
     pending_relayout: bool,
 }
@@ -391,6 +394,7 @@ pub fn run(config: Config) -> Result<()> {
                 slide: (Spring::new(0.0, SLIDE_STIFFNESS, SLIDE_RATIO), Spring::new(0.0, SLIDE_STIFFNESS, SLIDE_RATIO)),
                 island_origin: None,
                 dock_polling: false,
+                pop_next: false,
                 pending_relayout: false,
                 palette,
                 wallpaper: Wallpaper::default(),
@@ -646,7 +650,8 @@ fn relayout() -> Result<()> {
         let (ox, oy) = placement::inner_offset(anchor, cw as f32, ch as f32, iw, ih);
         let new_origin = (x as f32 + ox, y as f32 + oy);
         let same_screen = old.is_some_and(|l| l.hmon == hmon.0 as isize && l.dpi == dpi);
-        match (a.island_origin, same_screen) {
+        let pop = std::mem::take(&mut a.pop_next);
+        match (a.island_origin, same_screen && !pop) {
             (Some((px, py)), true) => {
                 a.slide.0.value = px - new_origin.0;
                 a.slide.1.value = py - new_origin.1;
@@ -678,6 +683,12 @@ fn relayout() -> Result<()> {
         }
         a.pending_relayout = false;
         a.retarget();
+        if pop {
+            // Grow out of a dot where it now is (like at startup), which
+            // reads as "moved" without a long trip across the screen.
+            let dot = base.1 * 0.5;
+            a.shape.start_from(dot, dot);
+        }
         a.dirty = true;
     });
     if let Some(t) = found {
@@ -716,8 +727,11 @@ fn check_dock() {
     let Some((monitor, docked)) = with_app(|a| a.layout.map(|l| (l.monitor, l.docked))).flatten() else {
         return;
     };
-    let shown = taskbar::query(monitor).is_some_and(|t| taskbar::fully_shown(t.rect, monitor));
+    let shown = taskbar::shown_at_bottom(monitor);
     if shown != docked {
+        // Jump with the taskbar rather than glide the length of the screen:
+        // the glide lagged behind it, and stuttered on busy PCs.
+        with_app(|a| a.pop_next = true);
         report(relayout());
         refresh_theme();
     }
@@ -942,7 +956,7 @@ fn apply_config(new: Config) {
         a.retarget();
     });
     if new.corner_radius != old.corner_radius {
-        if let Some(bd) = backdrop {
+        if let Some(bd) = backdrop.filter(|bd| bd.dwm_rounds()) {
             bd.set_corners(new.corner_radius);
         }
     }
@@ -1091,11 +1105,19 @@ fn frame() -> Result<()> {
         let dirty = (area != PxRect::full(pw, ph)).then_some(RECT { left: area.x0, top: area.y0, right: area.x1, bottom: area.y1 });
 
         // Keep the acrylic backdrop tucked inside the island's edge, deep
-        // enough that DWM's rounded corners stay within the island's curve.
+        // enough that its rounded corners stay within the island's curve.
         let op = match (app.backdrop, app.palette.backdrop.is_some()) {
             (Some(bd), true) => {
-                let dwm_radius = backdrop::dwm_corner_radius(app.config.corner_radius) * s;
-                let inset = backdrop::corner_inset(radius, dwm_radius, s.max(1.0));
+                let (inset, region_radius) = if bd.dwm_rounds() {
+                    // Windows 11: DWM's fixed 4 or 8 px corners.
+                    let dwm_radius = backdrop::dwm_corner_radius(app.config.corner_radius) * s;
+                    (backdrop::corner_inset(radius, dwm_radius, s.max(1.0)), 0.0)
+                } else {
+                    // Windows 10: a region following the island's own curve,
+                    // just inside its border.
+                    let inset = s.max(1.0);
+                    (inset, (radius - inset).max(0.0))
+                };
                 let (sx, sy) = (win_x as f32 + rect.x, win_y as f32 + rect.y);
                 let (x0, y0) = ((sx + inset).ceil() as i32, (sy + inset).ceil() as i32);
                 let (x1, y1) = ((sx + rect.w - inset).floor() as i32, (sy + rect.h - inset).floor() as i32);
@@ -1104,6 +1126,7 @@ fn frame() -> Result<()> {
                     y: y0,
                     w: x1 - x0,
                     h: y1 - y0,
+                    radius: region_radius.round() as i32,
                 };
                 if placement.w > 0 && placement.h > 0 {
                     let show = !app.backdrop_shown;

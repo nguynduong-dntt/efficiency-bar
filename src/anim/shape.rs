@@ -68,6 +68,17 @@ impl IslandShape {
         self.h.retarget(h, rh);
     }
 
+    /// Restart from a `w` by `h` shape (keeping the target), so the island
+    /// grows into place instead of gliding there.
+    pub fn start_from(&mut self, w: f32, h: f32) {
+        for (s, v) in [(&mut self.w, w), (&mut self.h, h)] {
+            s.value = v;
+            s.velocity = 0.0;
+        }
+        let (tw, th) = (self.w.target, self.h.target);
+        self.set_target(tw, th);
+    }
+
     pub fn step(&mut self, dt: f32) {
         self.w.step(dt);
         self.h.step(dt);

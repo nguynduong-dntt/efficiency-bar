@@ -6,7 +6,7 @@
   as a normal unpackaged app.
 -->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.1.0.0" name="Island" type="win32" />
+  <assemblyIdentity version="0.1.1.0" name="Island" type="win32" />
   <msix xmlns="urn:schemas-microsoft-com:msix.v1"
         publisher="CN=Island Dev"
         packageName="Island.DynamicIsland"

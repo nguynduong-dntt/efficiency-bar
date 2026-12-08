@@ -97,6 +97,23 @@ pub fn query(monitor: Rect) -> Option<TaskbarInfo> {
 }
 
 /// Whether "Automatically hide the taskbar" is on.
+/// Whether a taskbar sits fully shown at the bottom of `monitor`. A cheap
+/// check for polling an auto-hiding taskbar (no registry reads).
+pub fn shown_at_bottom(monitor: Rect) -> bool {
+    unsafe {
+        let main = FindWindowW(w!("Shell_TrayWnd"), None).ok().and_then(window_rect);
+        // A secondary monitor's taskbar has its own class.
+        let mut found = main.filter(|tb| at_bottom(*tb, monitor));
+        let mut after = None;
+        while found.is_none() {
+            let Ok(next) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) else { break };
+            found = window_rect(next).filter(|tb| at_bottom(*tb, monitor));
+            after = Some(next);
+        }
+        found.is_some_and(|tb| fully_shown(tb, monitor))
+    }
+}
+
 pub fn auto_hide() -> bool {
     let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
     let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) };

@@ -45,18 +45,33 @@ save.
 
 ## Install
 
-Requires Windows 11 (Windows 10 2004 or later may work) on a 64-bit PC.
+Requires Windows 11 or Windows 10 (version 2004 or later), 64-bit. No admin
+rights needed.
+
+**Quickest:** open PowerShell and run
+
+```powershell
+irm https://raw.githubusercontent.com/nguynduong-dntt/efficiency-bar/main/packaging/get.ps1 | iex
+```
+
+It downloads the latest release, checks it against the checksum GitHub lists
+for it, copies Efficiency Bar to `%LOCALAPPDATA%\Programs\Efficiency Bar`, adds
+it to the Start menu and starts it.
+
+**Or from the zip:**
 
 1. Download `EfficiencyBar-<version>-x64.zip` from the
-   [Releases](../../releases) page and extract it.
-2. In the extracted folder, open PowerShell and run:
+   [Releases](../../releases) page.
+2. Right-click the zip → *Properties* → tick **Unblock** → *OK*, then extract it.
+3. In the extracted folder, open PowerShell and run:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
-   This copies Efficiency Bar to `%LOCALAPPDATA%\Programs\Efficiency Bar`, adds it to the
-   Start menu and starts it. No admin rights needed.
-3. Windows may show a SmartScreen warning the first time, because this preview
-   isn't code-signed yet. Choose *More info → Run anyway*.
+
+Don't start `island.exe` straight from the extracted folder: that's what
+triggers Windows' blue SmartScreen box ("Windows protected your PC"), because
+this preview isn't code-signed yet. If you see it anyway, choose
+*More info → Run anyway*.
 
 ### Notifications need Developer Mode (for now)
 
