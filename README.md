@@ -5,7 +5,7 @@ top of your screen (or sits in the taskbar), stretches open to show what's
 happening, and shrinks back when it's done.
 
 Inspired by the iPhone's Dynamic Island and Samsung's Now Bar. Efficiency Bar is an independent project and
-is not affiliated with or endorsed by Apple.
+is not affiliated with or endorsed by Apple or Samsung.
 
 ## What it shows
 
