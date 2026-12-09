@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tiny_skia::{IntSize, Pixmap};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
@@ -43,6 +43,8 @@ const DB_FILE: &str = "wpndatabase.db";
 const CHECK_MS: u32 = 1000;
 /// App icons are fetched at this size (physical pixels).
 const ICON_PX: i32 = 96;
+/// A site's toasts this close together are one event (see [`Bursts`]).
+const BURST: Duration = Duration::from_secs(2);
 /// Toast pictures bigger than this aren't icons; skip them.
 const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -103,6 +105,7 @@ fn worker(out: &Sender<Notice>, notify: &dyn Fn()) -> Result<(), String> {
     });
 
     let mut names = HashMap::new();
+    let mut bursts = Bursts::default();
     let mut failing = false;
     loop {
         match watch {
@@ -114,7 +117,7 @@ fn worker(out: &Sender<Notice>, notify: &dyn Fn()) -> Result<(), String> {
         }
         // Windows may be mid-write, or the database may be rebuilt; a failed
         // check is retried on the next pass rather than ending the thread.
-        match check(&db, &mut last, &mut names, out, notify) {
+        match check(&db, &mut last, &mut names, &mut bursts, out, notify) {
             Ok(true) => failing = false,
             Ok(false) => return Ok(()), // the window is gone
             Err(e) if !failing => {
@@ -138,6 +141,7 @@ fn check(
     db: &Db,
     last: &mut i64,
     names: &mut HashMap<String, String>,
+    bursts: &mut Bursts,
     out: &Sender<Notice>,
     notify: &dyn Fn(),
 ) -> Result<bool, String> {
@@ -154,7 +158,14 @@ fn check(
     *last = newest;
     for (_, aumid, payload) in rows {
         let app = names.entry(aumid.clone()).or_insert_with(|| app_name(&aumid)).clone();
-        let Some(notice) = read(&aumid, app, &payload) else { continue };
+        let Some(toast) = parse_toast(&String::from_utf8_lossy(&payload)) else { continue };
+        if let Some(site) = &toast.site {
+            if bursts.repeat(&aumid, site, Instant::now()) {
+                crate::diag::log(&format!("folded a second notification from {site} into the one just before it"));
+                continue;
+            }
+        }
+        let Some(notice) = read(&aumid, app, toast) else { continue };
         if out.send(notice).is_err() {
             return Ok(false);
         }
@@ -163,10 +174,38 @@ fn check(
     Ok(true)
 }
 
+/// Sites often send two toasts at once for one event: Instagram follows a
+/// message (with the sender's photo) with a generic "You have unseen
+/// notifications". Keep the first of a site's toasts and drop any that
+/// follow within [`BURST`]. Only browser toasts name a site, so separate
+/// messages from chat apps are never merged.
+#[derive(Default)]
+struct Bursts {
+    last: Option<(String, String, Instant)>,
+}
+
+impl Bursts {
+    /// Whether this toast continues the previous one's burst.
+    fn repeat(&mut self, aumid: &str, site: &str, now: Instant) -> bool {
+        let repeat = self
+            .last
+            .as_ref()
+            .is_some_and(|(a, s, at)| a == aumid && s == site && now.duration_since(*at) < BURST);
+        if !repeat {
+            self.last = Some((aumid.to_string(), site.to_string(), now));
+        }
+        repeat
+    }
+}
+
 /// What a toast's XML says.
 #[derive(Debug, PartialEq)]
 struct Toast {
+    /// All text lines, the site line included.
     texts: Vec<String>,
+    /// The site a browser toast came from ("www.instagram.com"): the line
+    /// browsers mark as its attribution.
+    site: Option<String>,
     /// The small picture next to the text, if it's a local file.
     icon: Option<PathBuf>,
 }
@@ -178,11 +217,14 @@ fn parse_toast(xml: &str) -> Option<Toast> {
         .iter()
         .find(|b| b.attribute("template") == Some("ToastGeneric"))
         .or(bindings.first())?;
-    let texts = binding
-        .descendants()
-        .filter(|n| n.has_tag_name("text"))
-        .map(|n| n.text().unwrap_or_default().to_string())
-        .collect();
+    let text_nodes: Vec<_> = binding.descendants().filter(|n| n.has_tag_name("text")).collect();
+    let texts = text_nodes.iter().map(|n| n.text().unwrap_or_default().to_string()).collect();
+    let site = text_nodes
+        .iter()
+        .find(|n| n.attribute("placement") == Some("attribution"))
+        .and_then(|n| n.text())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     let images: Vec<_> = binding.descendants().filter(|n| n.has_tag_name("image")).collect();
     // Modern toasts mark the icon; the old templates ("ToastImageAndText02",
     // …) have just the one picture.
@@ -192,7 +234,7 @@ fn parse_toast(xml: &str) -> Option<Toast> {
         .find(|i| i.attribute("placement") == Some("appLogoOverride"))
         .or(if legacy { images.first() } else { None })
         .and_then(|i| local_path(i.attribute("src")?));
-    Some(Toast { texts, icon })
+    Some(Toast { texts, site, icon })
 }
 
 /// A toast image's `src` as a local file path. Web and package (`ms-appx:`)
@@ -221,8 +263,7 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn read(aumid: &str, app: String, payload: &[u8]) -> Option<Notice> {
-    let toast = parse_toast(&String::from_utf8_lossy(payload))?;
+fn read(aumid: &str, app: String, toast: Toast) -> Option<Notice> {
     let (title, body) = split_texts(&toast.texts, &app);
     // Browsers delete a toast's picture a few seconds after showing it, so
     // read it now. Without one, use the app's own icon.
@@ -373,6 +414,7 @@ mod tests {
     fn browser_toasts_carry_the_site_icon() {
         let toast = parse_toast(BROWSER_TOAST).unwrap();
         assert_eq!(toast.texts, strings(&["Facebook", "Quynh Anh: hi & bye", "facebook.com"]));
+        assert_eq!(toast.site.as_deref(), Some("facebook.com"));
         assert_eq!(
             toast.icon,
             Some(PathBuf::from(r"C:\Users\me\AppData\Local\Brave\Notification Resources\abc.tmp"))
@@ -404,7 +446,7 @@ mod tests {
                <image placement="appLogoOverride" src="{}"/></binding></visual></toast>"#,
             png.display()
         );
-        let notice = read("NoSuchApp.Test", "Brave".into(), xml.as_bytes()).unwrap();
+        let notice = read("NoSuchApp.Test", "Brave".into(), parse_toast(&xml).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((notice.title.as_str(), notice.body.as_str()), ("Facebook", "New message"));
         let icon = notice.icon.expect("the toast's own picture");
@@ -416,18 +458,41 @@ mod tests {
     fn a_deleted_picture_is_no_icon() {
         let xml = r#"<toast><visual><binding template="ToastGeneric"><text>Hi</text>
             <image placement="appLogoOverride" src="C:\no\such\file.tmp"/></binding></visual></toast>"#;
-        assert_eq!(read("NoSuchApp.Test", "X".into(), xml.as_bytes()).unwrap().icon, None);
+        assert_eq!(read("NoSuchApp.Test", "X".into(), parse_toast(xml).unwrap()).unwrap().icon, None);
+    }
+
+    #[test]
+    fn a_sites_second_toast_at_once_is_dropped() {
+        let mut b = Bursts::default();
+        let t = Instant::now();
+        assert!(!b.repeat("Brave", "www.instagram.com", t), "the message itself shows");
+        assert!(b.repeat("Brave", "www.instagram.com", t + Duration::from_millis(30)), "the generic follow-up doesn't");
+        // Another site, or the same site a while later, is its own event.
+        assert!(!b.repeat("Brave", "www.facebook.com", t + Duration::from_millis(60)));
+        assert!(!b.repeat("Brave", "www.facebook.com", t + Duration::from_secs(5)));
+        // The same site through another browser isn't merged either.
+        assert!(!b.repeat("Chrome", "www.facebook.com", t + Duration::from_millis(5100)));
+    }
+
+    #[test]
+    fn toasts_without_a_site_line_name_no_site() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text>Discord</text><text>hey</text></binding></visual></toast>"#;
+        assert_eq!(parse_toast(xml).unwrap().site, None);
     }
 
     /// Manual check against this PC's real notification database: run with
     /// `cargo test live_toast -- --ignored --nocapture`, then show a toast
-    /// within 20 seconds.
+    /// within 20 seconds. A second toast within 3 seconds is reported too.
     #[test]
     #[ignore]
     fn live_toast() {
         let rx = spawn(|| {});
         let n = rx.recv_timeout(Duration::from_secs(20)).expect("no toast arrived");
-        println!("LIVE: app={:?} aumid={:?} icon={:?}", n.app, n.aumid, n.icon.map(|a| (a.0.width(), a.0.height(), a.0.data()[..4].to_vec())));
+        let icon = n.icon.map(|a| (a.0.width(), a.0.height(), a.0.data()[..4].to_vec()));
+        println!("LIVE: app={:?} body={:?} icon={:?}", n.app, n.body, icon);
+        if let Ok(more) = rx.recv_timeout(Duration::from_secs(3)) {
+            println!("LIVE: a second one also arrived: {:?}", more.body);
+        }
     }
 
     #[test]
