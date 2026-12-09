@@ -1,39 +1,57 @@
 //! Notifications from other apps (browsers' web-push, chat apps, …), read
-//! through Windows' UserNotificationListener.
+//! from Windows' own notification database:
+//! `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`.
 //!
-//! Windows only allows this for an app with a package identity whose user has
-//! granted "notification access", so Island must run as its registered sparse
-//! package (see `packaging/README.md`). Unpackaged, this source quietly stays
-//! off and everything else works as usual.
+//! That's a file in your own profile, opened read-only, so this needs no
+//! package identity, no Developer Mode and no permission prompt. It also
+//! holds each toast's full XML, which the WinRT listener API doesn't expose.
+//! That XML includes the picture a toast shows: for a browser, the icon of
+//! the site that sent it (Facebook, Gmail, …) instead of the browser's own.
 //!
-//! A worker thread waits for the listener's change event (falling back to
-//! checking once a second if Windows refuses it) and forwards notifications
-//! it hasn't seen yet.
+//! A worker thread sleeps on a change notification for the database's
+//! folder (re-checking once a second in case one is missed), and forwards
+//! toasts newer than the last one it saw.
 
-use super::media::{Art, decode_stream};
-use std::collections::HashSet;
+use super::media::{Art, decode_bytes};
+use super::sqlite::Db;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime};
 use tiny_skia::{IntSize, Pixmap};
-use windows::Foundation::{Size, TypedEventHandler};
-use windows::UI::Notifications::UserNotificationChangedEventArgs;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP,
     ReleaseDC,
 };
-use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindFirstChangeNotificationW, FindNextChangeNotification,
+};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::Shell::{
+    IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT,
+};
 use windows::core::HSTRING;
-use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
-use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
-use windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
-use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
-const POLL: Duration = Duration::from_secs(1);
+/// The database, relative to `%LOCALAPPDATA%`.
+const DB_DIR: &str = r"Microsoft\Windows\Notifications";
+const DB_FILE: &str = "wpndatabase.db";
+/// Re-check this often even without a change notification.
+const CHECK_MS: u32 = 1000;
 /// App icons are fetched at this size (physical pixels).
 const ICON_PX: i32 = 96;
+/// Toast pictures bigger than this aren't icons; skip them.
+const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The newest notification's position. `Order` only grows, so anything
+/// above the last value we saw is new.
+const LAST_ORDER: &str = "SELECT IFNULL(MAX([Order]), 0) FROM Notification";
+const NEW_TOASTS: &str = "SELECT n.[Order], h.PrimaryId, n.Payload \
+     FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+     WHERE n.[Order] > ?1 AND n.Type = 'toast' ORDER BY n.[Order]";
 
 /// One notification, ready to show.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,13 +70,6 @@ pub struct Notice {
     pub count: u32,
 }
 
-/// Whether this process runs with a package identity (the sparse package).
-pub fn has_identity() -> bool {
-    let mut len = 0u32;
-    let status = unsafe { GetCurrentPackageFullName(&mut len, None) };
-    status != APPMODEL_ERROR_NO_PACKAGE
-}
-
 /// Start listening; each new notification is queued and `notify` is called.
 pub fn spawn(notify: impl Fn() + Send + 'static) -> Receiver<Notice> {
     let (tx, rx) = mpsc::channel();
@@ -66,116 +77,191 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Receiver<Notice> {
         .name("island-notifications".into())
         .spawn(move || {
             if let Err(e) = worker(&tx, &notify) {
-                eprintln!("island: notifications stopped: {e}");
+                crate::diag::log(&format!("notifications are off: {e}"));
             }
         })
         .expect("spawn notification thread");
     rx
 }
 
-fn worker(out: &Sender<Notice>, notify: &dyn Fn()) -> windows_core::Result<()> {
-    if !has_identity() {
-        crate::diag::log(
-            "notifications are off: they need the packaged build (one-time setup, see packaging\\README.md)",
-        );
-        return Ok(());
-    }
+fn worker(out: &Sender<Notice>, notify: &dyn Fn()) -> Result<(), String> {
     unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        // For the shell calls that look up app names and icons.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let listener = UserNotificationListener::Current()?;
-    let mut access = listener.GetAccessStatus()?;
-    if access == UserNotificationListenerAccessStatus::Unspecified {
-        // First run: Windows asks you to allow access.
-        access = listener.RequestAccessAsync()?.get()?;
-    }
-    if access != UserNotificationListenerAccessStatus::Allowed {
-        crate::diag::log(
-            "notification access was denied. Allow it in Settings > Privacy & security > \
-             Notifications > Island, then restart Island.",
-        );
-        return Ok(());
-    }
-    // Best: Windows tells us when the notification list changes, so we only
-    // look then. If the event is refused, check once a second instead.
-    let (changed_tx, changed_rx) = mpsc::channel::<()>();
-    let handler = TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(move |_, _| {
-        let _ = changed_tx.send(());
-        Ok(())
-    });
-    let event_driven = listener.NotificationChanged(&handler).is_ok();
-    crate::diag::log(if event_driven {
-        "listening for notifications (event-driven)"
+    let dir = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(DB_DIR)).ok_or("LOCALAPPDATA isn't set")?;
+    let db = Db::open_read_only(&dir.join(DB_FILE)).map_err(|e| format!("can't open the notification database: {e}"))?;
+    // Don't replay what's already in the notification center at startup.
+    let mut last = last_order(&db)?;
+
+    let flags = FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+    let watch = unsafe { FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, flags) }.ok();
+    crate::diag::log(if watch.is_some() {
+        "listening for notifications"
     } else {
         "listening for notifications (checking once a second)"
     });
 
-    // Don't replay what's already in the notification center at startup.
-    let mut seen: HashSet<u32> = current(&listener)?.iter().filter_map(|n| n.Id().ok()).collect();
+    let mut names = HashMap::new();
+    let mut failing = false;
     loop {
-        if event_driven {
-            if changed_rx.recv().is_err() {
-                return Ok(());
-            }
-            // Several changes often arrive together; take them in one pass.
-            while changed_rx.try_recv().is_ok() {}
-        } else {
-            std::thread::sleep(POLL);
+        match watch {
+            Some(handle) => unsafe {
+                WaitForSingleObject(handle, CHECK_MS);
+                let _ = FindNextChangeNotification(handle);
+            },
+            None => std::thread::sleep(Duration::from_millis(CHECK_MS as u64)),
         }
-        let list = current(&listener)?;
-        let mut now_present = HashSet::with_capacity(list.len());
-        for n in &list {
-            let Ok(id) = n.Id() else { continue };
-            now_present.insert(id);
-            if !seen.contains(&id) {
-                if let Some(notice) = read(n) {
-                    if out.send(notice).is_err() {
-                        return Ok(());
-                    }
-                    notify();
-                }
+        // Windows may be mid-write, or the database may be rebuilt; a failed
+        // check is retried on the next pass rather than ending the thread.
+        match check(&db, &mut last, &mut names, out, notify) {
+            Ok(true) => failing = false,
+            Ok(false) => return Ok(()), // the window is gone
+            Err(e) if !failing => {
+                crate::diag::log(&format!("couldn't read notifications ({e}); retrying"));
+                failing = true;
             }
+            Err(_) => {}
         }
-        // Forget dismissed ones so the set doesn't grow forever.
-        seen = now_present;
     }
 }
 
-fn current(listener: &UserNotificationListener) -> windows_core::Result<Vec<UserNotification>> {
-    Ok(listener.GetNotificationsAsync(NotificationKinds::Toast)?.get()?.into_iter().collect())
+fn last_order(db: &Db) -> Result<i64, String> {
+    let mut last = 0;
+    db.query(LAST_ORDER, None, |r| last = r.int(0))?;
+    Ok(last)
 }
 
-fn read(n: &UserNotification) -> Option<Notice> {
-    let app_info = n.AppInfo().ok()?;
-    let aumid = app_info.AppUserModelId().map(|s| s.to_string()).unwrap_or_default();
-    let info = app_info.DisplayInfo().ok()?;
-    let app = info.DisplayName().ok()?.to_string();
-    let texts: Vec<String> = n
-        .Notification()
-        .ok()
-        .and_then(|t| t.Visual().ok())
-        .and_then(|v| v.GetBinding(&KnownNotificationBindings::ToastGeneric().ok()?).ok())
-        .and_then(|b| b.GetTextElements().ok())
-        .map(|els| els.into_iter().filter_map(|t| t.Text().ok()).map(|s| s.to_string()).collect())
-        .unwrap_or_default();
-    let (title, body) = split_texts(&texts, &app);
+/// Forward toasts that arrived since `last`. `Ok(false)` once nobody is
+/// listening any more.
+fn check(
+    db: &Db,
+    last: &mut i64,
+    names: &mut HashMap<String, String>,
+    out: &Sender<Notice>,
+    notify: &dyn Fn(),
+) -> Result<bool, String> {
+    let newest = last_order(db)?;
+    if newest <= *last {
+        // Nothing new (or the database was cleared and started over).
+        *last = newest;
+        return Ok(true);
+    }
+    let mut rows = Vec::new();
+    db.query(NEW_TOASTS, Some(*last), |r| {
+        rows.push((r.int(0), String::from_utf8_lossy(r.bytes(1)).into_owned(), r.bytes(2).to_vec()))
+    })?;
+    *last = newest;
+    for (_, aumid, payload) in rows {
+        let app = names.entry(aumid.clone()).or_insert_with(|| app_name(&aumid)).clone();
+        let Some(notice) = read(&aumid, app, &payload) else { continue };
+        if out.send(notice).is_err() {
+            return Ok(false);
+        }
+        notify();
+    }
+    Ok(true)
+}
 
-    // Store apps provide a logo; desktop apps (Discord, browsers) don't, so
-    // fall back to the icon the Start menu shows for the app.
-    let icon = info
-        .GetLogo(Size { Width: 64.0, Height: 64.0 })
-        .ok()
-        .and_then(|logo| logo.OpenReadAsync().ok()?.get().ok())
-        .and_then(|stream| decode_stream(&stream))
-        .map(|(art, _)| art)
-        .or_else(|| shell_icon(&aumid));
+/// What a toast's XML says.
+#[derive(Debug, PartialEq)]
+struct Toast {
+    texts: Vec<String>,
+    /// The small picture next to the text, if it's a local file.
+    icon: Option<PathBuf>,
+}
 
+fn parse_toast(xml: &str) -> Option<Toast> {
+    let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
+    let bindings: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("binding")).collect();
+    let binding = bindings
+        .iter()
+        .find(|b| b.attribute("template") == Some("ToastGeneric"))
+        .or(bindings.first())?;
+    let texts = binding
+        .descendants()
+        .filter(|n| n.has_tag_name("text"))
+        .map(|n| n.text().unwrap_or_default().to_string())
+        .collect();
+    let images: Vec<_> = binding.descendants().filter(|n| n.has_tag_name("image")).collect();
+    // Modern toasts mark the icon; the old templates ("ToastImageAndText02",
+    // …) have just the one picture.
+    let legacy = binding.attribute("template").is_some_and(|t| t.starts_with("ToastImage"));
+    let icon = images
+        .iter()
+        .find(|i| i.attribute("placement") == Some("appLogoOverride"))
+        .or(if legacy { images.first() } else { None })
+        .and_then(|i| local_path(i.attribute("src")?));
+    Some(Toast { texts, icon })
+}
+
+/// A toast image's `src` as a local file path. Web and package (`ms-appx:`)
+/// images are skipped: there's nothing to fetch them from.
+fn local_path(src: &str) -> Option<PathBuf> {
+    let path = match src.strip_prefix("file:///") {
+        Some(rest) => percent_decode(rest)?.replace('/', "\\"),
+        None => src.to_string(),
+    };
+    let b = path.as_bytes();
+    let absolute = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    absolute.then(|| PathBuf::from(path))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn read(aumid: &str, app: String, payload: &[u8]) -> Option<Notice> {
+    let toast = parse_toast(&String::from_utf8_lossy(payload))?;
+    let (title, body) = split_texts(&toast.texts, &app);
+    // Browsers delete a toast's picture a few seconds after showing it, so
+    // read it now. Without one, use the app's own icon.
+    let picture = toast.icon.as_deref().and_then(load_icon);
+    let icon = picture.clone().or_else(|| shell_icon(aumid));
     crate::diag::log(&format!(
-        "notification from {app:?} ({aumid}): {} text line(s), icon {}",
-        texts.len(),
-        if icon.is_some() { "found" } else { "missing" }
+        "notification from {app:?} ({aumid}): {} text line(s), {}",
+        toast.texts.len(),
+        match (&picture, &icon) {
+            (Some(_), _) => "its own icon",
+            (None, Some(_)) => "the app's icon",
+            (None, None) => "no icon",
+        }
     ));
-    Some(Notice { app, aumid, title, body, icon, received: SystemTime::now(), count: 1 })
+    Some(Notice { app, aumid: aumid.to_string(), title, body, icon, received: SystemTime::now(), count: 1 })
+}
+
+fn load_icon(path: &Path) -> Option<Art> {
+    if std::fs::metadata(path).ok()?.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    decode_bytes(&std::fs::read(path).ok()?).map(|(art, _)| art)
+}
+
+/// An app's name as the Start menu shows it ("Brave", "Discord"), falling
+/// back to its AppUserModelID.
+fn app_name(aumid: &str) -> String {
+    let name = unsafe {
+        let path = HSTRING::from(format!("shell:AppsFolder\\{aumid}"));
+        SHCreateItemFromParsingName::<_, _, IShellItem>(&path, None)
+            .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY))
+            .ok()
+            .map(|raw| {
+                let name = raw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(raw.0 as *const _));
+                name
+            })
+    };
+    name.filter(|n| !n.is_empty()).unwrap_or_else(|| aumid.to_string())
 }
 
 /// An app's icon as the Start menu shows it, via `shell:AppsFolder\<AUMID>`.
@@ -269,6 +355,79 @@ mod tests {
     #[test]
     fn empty_toast_uses_app_name() {
         assert_eq!(split_texts(&strings(&["", "  "]), "Slack"), ("Slack".into(), String::new()));
+    }
+
+    /// The shape Chromium browsers (Brave, Chrome, Edge) send.
+    const BROWSER_TOAST: &str = r#"<toast launch="0|0|Default|Brave|0|https://www.facebook.com/|p#1">
+ <visual>
+  <binding template="ToastGeneric">
+   <text>Facebook</text>
+   <text>Quynh Anh: hi &amp; bye</text>
+   <text placement="attribution">facebook.com</text>
+   <image placement="appLogoOverride" src="C:\Users\me\AppData\Local\Brave\Notification Resources\abc.tmp" hint-crop="none"/>
+  </binding>
+ </visual>
+</toast>"#;
+
+    #[test]
+    fn browser_toasts_carry_the_site_icon() {
+        let toast = parse_toast(BROWSER_TOAST).unwrap();
+        assert_eq!(toast.texts, strings(&["Facebook", "Quynh Anh: hi & bye", "facebook.com"]));
+        assert_eq!(
+            toast.icon,
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local\Brave\Notification Resources\abc.tmp"))
+        );
+    }
+
+    #[test]
+    fn only_the_icon_counts_and_only_local_files() {
+        let hero = r#"<toast><visual><binding template="ToastGeneric"><text>Hi</text>
+            <image placement="hero" src="C:\big.png"/></binding></visual></toast>"#;
+        assert_eq!(parse_toast(hero).unwrap().icon, None);
+        let web = r#"<toast><visual><binding template="ToastGeneric"><text>Hi</text>
+            <image placement="appLogoOverride" src="https://example.com/a.png"/></binding></visual></toast>"#;
+        assert_eq!(parse_toast(web).unwrap().icon, None);
+        let legacy = r#"<toast><visual><binding template="ToastImageAndText02">
+            <image id="1" src="file:///C:/Users/me/My%20Pics/a.png"/><text id="1">Hi</text></binding></visual></toast>"#;
+        assert_eq!(parse_toast(legacy).unwrap().icon, Some(PathBuf::from(r"C:\Users\me\My Pics\a.png")));
+        assert_eq!(parse_toast("not xml"), None);
+    }
+
+    #[test]
+    fn reads_the_toast_picture_from_disk() {
+        let dir = std::env::temp_dir().join(format!("island-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("icon.tmp");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([24, 119, 242, 255])).save_with_format(&png, image::ImageFormat::Png).unwrap();
+        let xml = format!(
+            r#"<toast><visual><binding template="ToastGeneric"><text>Facebook</text><text>New message</text>
+               <image placement="appLogoOverride" src="{}"/></binding></visual></toast>"#,
+            png.display()
+        );
+        let notice = read("NoSuchApp.Test", "Brave".into(), xml.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((notice.title.as_str(), notice.body.as_str()), ("Facebook", "New message"));
+        let icon = notice.icon.expect("the toast's own picture");
+        // Facebook blue, not the browser's icon.
+        assert_eq!(&icon.0.data()[..3], &[24, 119, 242]);
+    }
+
+    #[test]
+    fn a_deleted_picture_is_no_icon() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text>Hi</text>
+            <image placement="appLogoOverride" src="C:\no\such\file.tmp"/></binding></visual></toast>"#;
+        assert_eq!(read("NoSuchApp.Test", "X".into(), xml.as_bytes()).unwrap().icon, None);
+    }
+
+    /// Manual check against this PC's real notification database: run with
+    /// `cargo test live_toast -- --ignored --nocapture`, then show a toast
+    /// within 20 seconds.
+    #[test]
+    #[ignore]
+    fn live_toast() {
+        let rx = spawn(|| {});
+        let n = rx.recv_timeout(Duration::from_secs(20)).expect("no toast arrived");
+        println!("LIVE: app={:?} aumid={:?} icon={:?}", n.app, n.aumid, n.icon.map(|a| (a.0.width(), a.0.height(), a.0.data()[..4].to_vec())));
     }
 
     #[test]

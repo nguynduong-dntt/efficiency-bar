@@ -1,6 +1,5 @@
 //! Embeds into island.exe:
-//! - packaging/island.exe.manifest, which links the exe to its sparse package
-//!   identity (needed to read notifications; harmless when not registered);
+//! - packaging/island.exe.manifest;
 //! - packaging/app.rc: the app and tray icons and the "Efficiency Bar" name.
 
 use std::path::{Path, PathBuf};

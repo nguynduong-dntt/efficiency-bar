@@ -4,5 +4,6 @@
 pub mod media;
 pub mod notifications;
 pub mod power;
+pub mod sqlite;
 pub mod timer;
 pub mod volume;

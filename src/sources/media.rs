@@ -288,8 +288,13 @@ pub fn decode_stream(stream: &IRandomAccessStreamWithContentType) -> Option<(Art
     reader.LoadAsync(size as u32).ok()?.get().ok()?;
     let mut bytes = vec![0u8; size as usize];
     reader.ReadBytes(&mut bytes).ok()?;
+    decode_bytes(&bytes)
+}
 
-    let img = image::load_from_memory(&bytes).ok()?;
+/// Decode an image file's bytes (PNG, JPEG, WebP, BMP) into square art plus
+/// an accent color.
+pub fn decode_bytes(bytes: &[u8]) -> Option<(Art, Rgba)> {
+    let img = image::load_from_memory(bytes).ok()?;
     let img = img.resize_to_fill(ART_PX, ART_PX, image::imageops::FilterType::Triangle).to_rgba8();
     let accent = accent_from(average(&img));
     let mut data = img.into_raw();

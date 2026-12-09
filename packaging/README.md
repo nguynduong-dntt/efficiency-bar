@@ -1,42 +1,24 @@
-# Notifications setup (one time)
+# How notifications work
 
-Windows only lets an app read other apps' notifications if it has a
-**package identity** and you've **allowed notification access**. Efficiency Bar gets
-that identity from a *sparse package*: a small manifest registered against
-the `island.exe` you build, in place. Nothing is installed or copied.
+Efficiency Bar reads other apps' notifications from Windows' own notification
+database, `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`.
+That's a file in your own profile, opened read-only, so there's nothing to
+set up: no Developer Mode, no package registration, no permission prompt.
 
-Without this setup Efficiency Bar works normally; only notifications are off.
+The database holds each notification's full content, including the picture
+it shows. For browser notifications that picture is the icon of the site
+that sent it (Facebook, Gmail, …), so Efficiency Bar shows that instead of
+the browser's icon.
 
-## Steps
-
-1. **Turn on Developer Mode**: Settings → System → For developers →
-   *Developer Mode* → On. (Needed because the package is registered unsigned.)
-2. **Build and register**, from the project folder:
-   ```powershell
-   cargo build --release
-   .\packaging\register.ps1
-   ```
-3. **Start Efficiency Bar**: `cargo run --release`. The first time, Windows asks
-   whether Efficiency Bar may access your notifications. Choose **Allow**.
-
-You can change your answer later in Settings → Privacy & security →
-Notifications → *Allow apps to access your notifications*.
+Versions before 0.2.0 needed Developer Mode and a registered package instead.
+`install.ps1` removes that old registration; you can turn Developer Mode back
+off if you only had it on for Efficiency Bar.
 
 ## Tips
 
 - **Avoid double pop-ups:** in Settings → System → Notifications, turn off
-  *Show notification banners* for an app (e.g. Chrome). Its notifications
-  still reach the notification center, and therefore Efficiency Bar, but Windows no
-  longer shows its own banner.
-- **Browser notifications** reach Efficiency Bar when the browser uses Windows'
-  native notifications (the default in Chrome and Edge).
-- The registration points at `target\release`. Rebuilding is fine; moving the
-  project folder means running `register.ps1` again.
-
-## Undo
-
-```powershell
-.\packaging\register.ps1 -Unregister
-```
-
-Then turn Developer Mode back off if you like.
+  *Show notification banners* for an app (e.g. your browser). Its
+  notifications still reach the notification center, and therefore
+  Efficiency Bar, but Windows no longer shows its own banner.
+- **Browser notifications** reach Efficiency Bar when the browser uses
+  Windows' native notifications (the default in Chrome, Edge and Brave).

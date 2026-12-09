@@ -475,7 +475,7 @@ pub fn run(config: Config) -> Result<()> {
         });
         // Volume changes arrive as WM_APP_VOLUME.
         volume::spawn(hwnd, WM_APP_VOLUME);
-        // Notifications (no-op unless running as the registered package).
+        // Other apps' notifications arrive as WM_APP_NOTICE.
         let rx = notifications::spawn(move || {
             let _ = PostMessageW(Some(HWND(hwnd_bits as *mut c_void)), WM_APP_NOTICE, WPARAM(0), LPARAM(0));
         });

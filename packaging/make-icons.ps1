@@ -6,7 +6,6 @@
 # (512 at least), sRGB. Writes, next to it in packaging\assets:
 #   app.ico                  the exe icon (16-256 px), embedded by build.rs
 #   tray.ico                 the notification-area icon: just the pill
-#   Square44x44Logo*.png, Square150x150Logo.png, StoreLogo.png   package logos
 param([string]$Source = (Join-Path $PSScriptRoot "assets\icon.png"))
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
@@ -55,10 +54,6 @@ function New-Square([int]$size, [bool]$pillOnly) {
     $bmp
 }
 
-function Save-Png([System.Drawing.Bitmap]$bmp, [string]$file) {
-    $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
-}
-
 # An .ico made of PNG images (supported since Windows Vista).
 function Save-Ico([int[]]$sizes, [bool]$pillOnly, [string]$file) {
     $pngs = foreach ($s in $sizes) {
@@ -80,14 +75,5 @@ function Save-Ico([int[]]$sizes, [bool]$pillOnly, [string]$file) {
 
 Save-Ico @(16, 20, 24, 32, 40, 48, 64, 256) $false (Join-Path $assets "app.ico")
 Save-Ico @(16, 20, 24, 32, 40, 48, 64) $true (Join-Path $assets "tray.ico")
-foreach ($l in @(@("Square44x44Logo.png", 44), @("Square150x150Logo.png", 150), @("StoreLogo.png", 50))) {
-    $b = New-Square $l[1] $false; Save-Png $b (Join-Path $assets $l[0]); $b.Dispose()
-}
-# Exact sizes for the taskbar, Start and Alt+Tab, drawn without a tile plate.
-foreach ($s in 16, 24, 32, 48, 256) {
-    $b = New-Square $s $false
-    Save-Png $b (Join-Path $assets "Square44x44Logo.targetsize-$($s)_altform-unplated.png")
-    Save-Png $b (Join-Path $assets "Square44x44Logo.targetsize-$s.png"); $b.Dispose()
-}
 $src.Dispose()
 "icons written to $assets"

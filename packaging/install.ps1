@@ -4,15 +4,12 @@
 
 .DESCRIPTION
   Run from the extracted release folder. Copies Efficiency Bar to
-  %LOCALAPPDATA%\Programs\Efficiency Bar, adds a Start menu shortcut, registers the
-  package identity Efficiency Bar needs to read notifications (only possible with
-  Developer Mode on), and starts it. Running it again updates Efficiency Bar in
-  place; your settings in %APPDATA%\island are kept.
+  %LOCALAPPDATA%\Programs\Efficiency Bar, adds a Start menu shortcut and starts
+  it. Running it again updates Efficiency Bar in place; your settings in
+  %APPDATA%\island are kept.
 
 .PARAMETER Destination
   Where to install. Default: %LOCALAPPDATA%\Programs\Efficiency Bar.
-.PARAMETER SkipNotifications
-  Don't register the package identity (notifications stay off).
 .PARAMETER NoLaunch
   Don't start Efficiency Bar afterwards.
 
@@ -21,12 +18,10 @@
 #>
 param(
     [string]$Destination = (Join-Path $env:LOCALAPPDATA 'Programs\Efficiency Bar'),
-    [switch]$SkipNotifications,
     [switch]$NoLaunch
 )
 $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
-$packageName = 'Island.DynamicIsland'
 
 if (-not (Test-Path (Join-Path $src 'island.exe'))) {
     throw "island.exe not found next to install.ps1. Run this from the extracted release folder."
@@ -44,9 +39,9 @@ Copy-Item (Join-Path $src 'island.exe') $Destination -Force
 foreach ($f in 'uninstall.ps1', 'README.md', 'LICENSE') {
     if (Test-Path (Join-Path $src $f)) { Copy-Item (Join-Path $src $f) $Destination -Force }
 }
+# Versions before 0.2.0 kept a package manifest here.
 $pkgDir = Join-Path $Destination 'package'
 if (Test-Path $pkgDir) { Remove-Item $pkgDir -Recurse -Force }
-Copy-Item (Join-Path $src 'package') $pkgDir -Recurse
 # Files from a downloaded zip are marked as "from the internet"; clear that.
 Get-ChildItem $Destination -Recurse -File | Unblock-File
 "Installed to $Destination"
@@ -63,22 +58,12 @@ $s.Description = 'Efficiency Bar'
 $s.Save()
 "Added Efficiency Bar to the Start menu"
 
-# Package identity, for notifications.
-if ($SkipNotifications) {
-    "Skipped notifications setup (-SkipNotifications)."
-} else {
-    $devMode = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
-    if ($devMode -ne 1) {
-        ""
-        "Notifications are off: they need Developer Mode in this preview."
-        "To turn them on: Settings > System > For developers > Developer Mode, then run install.ps1 again."
-        ""
-    } else {
-        $existing = Get-AppxPackage -Name $packageName
-        if ($existing) { Remove-AppxPackage $existing.PackageFullName }
-        Add-AppxPackage -Register (Join-Path $pkgDir 'AppxManifest.xml') -ExternalLocation $Destination
-        "Notifications set up. The first time Efficiency Bar starts, Windows asks to allow notification access: choose Allow."
-    }
+# Versions before 0.2.0 needed a package registration (and Developer Mode)
+# to read notifications. 0.2.0 reads them without one, so remove it.
+$old = Get-AppxPackage -Name 'Island.DynamicIsland' -ErrorAction SilentlyContinue
+if ($old) {
+    Remove-AppxPackage $old.PackageFullName
+    "Removed the old notifications package (no longer needed)"
 }
 
 if (-not $NoLaunch) {

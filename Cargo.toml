@@ -1,6 +1,6 @@
 [package]
 name = "island"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "An animated status pill for Windows: media, notifications, timers and more"
 
@@ -12,6 +12,8 @@ tiny-skia = "0.11"
 toml = "0.8"
 # The `implement` macro for COM callbacks (must match the `windows` version).
 windows-core = "0.61"
+# Parses the toast XML Windows stores for each notification.
+roxmltree = "0.21"
 
 [dependencies.windows]
 version = "0.61"
@@ -21,10 +23,6 @@ features = [
     "Media",
     "Media_Control",
     "Storage_Streams",
-    "UI_Notifications",
-    "UI_Notifications_Management",
-    "ApplicationModel",
-    "Win32_Storage_Packaging_Appx",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",

@@ -11,8 +11,9 @@ is not affiliated with or endorsed by Apple or Samsung.
 
 - **Now playing**: title, artist and cover art from any app that reports media
   to Windows (Spotify, browsers, YouTube…), with play/pause, next and previous.
-- **Notifications** from your apps and browsers, with the app's icon. Click one
-  to open the app, or dismiss it.
+- **Notifications** from your apps and browsers. Browser notifications show
+  the icon of the site that sent them (Facebook, Gmail…), other apps show
+  their own icon. Click one to open the app, or dismiss it.
 - **Volume and battery** changes, as a quick heads-up.
 - **Alarm, Timer and Stopwatch**, built in. Alarms are saved and can repeat.
 - **Date and time** while nothing else is going on.
@@ -79,16 +80,11 @@ If the blue box shows up anyway (say, you skipped step 2), choose
 *More info → Run anyway*. That's safe for a copy you got from this repo's
 Releases page.
 
-### Notifications need Developer Mode (for now)
+### Notifications
 
-Windows only lets an app read notifications when it has a *package identity*.
-This preview registers that identity unsigned, which Windows allows only with
-**Developer Mode** on: *Settings → System → Advanced → For developers → Developer Mode*.
-
-Turn it on **before** running `install.ps1`. The first time Efficiency Bar starts,
-Windows asks whether it may access your notifications; choose **Allow**.
-Without Developer Mode everything else works; only notifications are off.
-A signed release that drops this requirement is planned.
+Notifications work right away: no Developer Mode, no permission prompt.
+Efficiency Bar reads them, read-only, from the notification database Windows
+keeps in your profile ([details](packaging/README.md)).
 
 **Tip:** to avoid two pop-ups per notification, turn off *Show notification
 banners* for that app in *Settings → System → Notifications*. Its
@@ -106,7 +102,8 @@ them too.
 ## Privacy
 
 Efficiency Bar runs entirely on your PC. It makes no network connections and collects
-nothing. Notifications and media info are read only to be displayed.
+nothing. Notifications and media info are read only to be displayed, and never
+changed or deleted.
 
 ## Build from source
 
@@ -117,8 +114,8 @@ cargo build --release
 cargo run --release
 ```
 
-To get notifications while developing, register the package against your
-build once: see [packaging/README.md](packaging/README.md).
+Building needs the Windows SDK (it comes with the MSVC build tools), for the
+app icon and for Windows' built-in SQLite.
 
 To make a release zip: `.\packaging\make-release.ps1` (output in `dist\`).
 
