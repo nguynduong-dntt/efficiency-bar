@@ -201,7 +201,8 @@ impl Bursts {
 /// What a toast's XML says.
 #[derive(Debug, PartialEq)]
 struct Toast {
-    /// All text lines, the site line included.
+    /// The text lines to show. The site line is left out: the title
+    /// already names the site.
     texts: Vec<String>,
     /// The site a browser toast came from ("www.instagram.com"): the line
     /// browsers mark as its attribution.
@@ -218,10 +219,11 @@ fn parse_toast(xml: &str) -> Option<Toast> {
         .find(|b| b.attribute("template") == Some("ToastGeneric"))
         .or(bindings.first())?;
     let text_nodes: Vec<_> = binding.descendants().filter(|n| n.has_tag_name("text")).collect();
-    let texts = text_nodes.iter().map(|n| n.text().unwrap_or_default().to_string()).collect();
+    let is_site = |n: &&roxmltree::Node| n.attribute("placement") == Some("attribution");
+    let texts = text_nodes.iter().filter(|n| !is_site(n)).map(|n| n.text().unwrap_or_default().to_string()).collect();
     let site = text_nodes
         .iter()
-        .find(|n| n.attribute("placement") == Some("attribution"))
+        .find(is_site)
         .and_then(|n| n.text())
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
@@ -413,7 +415,8 @@ mod tests {
     #[test]
     fn browser_toasts_carry_the_site_icon() {
         let toast = parse_toast(BROWSER_TOAST).unwrap();
-        assert_eq!(toast.texts, strings(&["Facebook", "Quynh Anh: hi & bye", "facebook.com"]));
+        // The site line isn't shown, only used to recognize the site.
+        assert_eq!(toast.texts, strings(&["Facebook", "Quynh Anh: hi & bye"]));
         assert_eq!(toast.site.as_deref(), Some("facebook.com"));
         assert_eq!(
             toast.icon,
