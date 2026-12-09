@@ -724,11 +724,14 @@ fn sync_dock_poll(on: bool) {
 
 /// Re-dock/undock if the taskbar's visibility no longer matches the layout.
 fn check_dock() {
-    let Some((monitor, docked)) = with_app(|a| a.layout.map(|l| (l.monitor, l.docked))).flatten() else {
+    let Some((monitor, docked, taskbar_mode)) =
+        with_app(|a| a.layout.map(|l| (l.monitor, l.docked, a.config.taskbar))).flatten()
+    else {
         return;
     };
-    let shown = taskbar::shown_at_bottom(monitor);
-    if shown != docked {
+    // Only taskbar mode docks. Outside it a visible taskbar is no change:
+    // treating it as one re-ran the "pop in" on every window switch.
+    if taskbar_mode && taskbar::shown_at_bottom(monitor) != docked {
         // Jump with the taskbar rather than glide the length of the screen:
         // the glide lagged behind it, and stuttered on busy PCs.
         with_app(|a| a.pop_next = true);

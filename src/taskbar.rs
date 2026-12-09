@@ -96,7 +96,6 @@ pub fn query(monitor: Rect) -> Option<TaskbarInfo> {
     None
 }
 
-/// Whether "Automatically hide the taskbar" is on.
 /// Whether a taskbar sits fully shown at the bottom of `monitor`. A cheap
 /// check for polling an auto-hiding taskbar (no registry reads).
 pub fn shown_at_bottom(monitor: Rect) -> bool {
@@ -114,6 +113,7 @@ pub fn shown_at_bottom(monitor: Rect) -> bool {
     }
 }
 
+/// Whether "Automatically hide the taskbar" is on.
 pub fn auto_hide() -> bool {
     let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
     let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) };
