@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Embedded into island.exe by build.rs. -->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.2.2.0" name="Island" type="win32" />
+  <assemblyIdentity version="0.2.3.0" name="Island" type="win32" />
 </assembly>

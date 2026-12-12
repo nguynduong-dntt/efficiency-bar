@@ -11,6 +11,7 @@ is not affiliated with or endorsed by Apple or Samsung.
 
 - **Now playing**: title, artist and cover art from any app that reports media
   to Windows (Spotify, browsers, YouTube…), with play/pause, next and previous.
+  Browser media without cover art (a Facebook video) shows the site's icon.
 - **Notifications** from your apps and browsers. Browser notifications show
   the icon of the site that sent them (Facebook, Gmail…), other apps show
   their own icon. Click one to open the app, or dismiss it.
@@ -104,6 +105,11 @@ them too.
 Efficiency Bar runs entirely on your PC. It makes no network connections and collects
 nothing. Notifications and media info are read only to be displayed, and never
 changed or deleted.
+
+To show a website's icon on media and notifications from Brave, Chrome, Edge
+or Vivaldi, it looks up that one site in the browser's own favicon store, and
+finds which site a page title belongs to in the browser's history. Both are
+read on your PC, read-only, and nothing from them is saved or sent anywhere.
 
 ## Build from source
 

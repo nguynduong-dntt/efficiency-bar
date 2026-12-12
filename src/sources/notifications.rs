@@ -209,6 +209,10 @@ struct Toast {
     site: Option<String>,
     /// The small picture next to the text, if it's a local file.
     icon: Option<PathBuf>,
+    /// For a browser toast, the sending site's host and the browser profile
+    /// it came from, to find the site's icon when the toast has none.
+    host: Option<String>,
+    profile: Option<String>,
 }
 
 fn parse_toast(xml: &str) -> Option<Toast> {
@@ -236,7 +240,16 @@ fn parse_toast(xml: &str) -> Option<Toast> {
         .find(|i| i.attribute("placement") == Some("appLogoOverride"))
         .or(if legacy { images.first() } else { None })
         .and_then(|i| local_path(i.attribute("src")?));
-    Some(Toast { texts, site, icon })
+    // Chromium browsers put the profile and the site's address in the launch
+    // argument: "0|0|Default|Brave|0|https://www.instagram.com/|…".
+    let launch: Vec<&str> = doc.root_element().attribute("launch").unwrap_or_default().split('|').collect();
+    let host = launch
+        .iter()
+        .find_map(|f| super::site_icons::host_of(f))
+        .map(str::to_string)
+        .or_else(|| site.clone());
+    let profile = launch.get(2).filter(|p| launch.len() > 5 && !p.is_empty()).map(|p| p.to_string());
+    Some(Toast { texts, site, icon, host, profile })
 }
 
 /// A toast image's `src` as a local file path. Web and package (`ms-appx:`)
@@ -268,8 +281,12 @@ fn percent_decode(s: &str) -> Option<String> {
 fn read(aumid: &str, app: String, toast: Toast) -> Option<Notice> {
     let (title, body) = split_texts(&toast.texts, &app);
     // Browsers delete a toast's picture a few seconds after showing it, so
-    // read it now. Without one, use the app's own icon.
-    let picture = toast.icon.as_deref().and_then(load_icon);
+    // read it now. Without one, a browser toast gets its site's icon, and
+    // anything else the app's own icon.
+    let picture = toast.icon.as_deref().and_then(load_icon).or_else(|| {
+        let host = toast.host.as_deref()?;
+        super::site_icons::for_host(aumid, host, toast.profile.as_deref()).map(|(art, _)| art)
+    });
     let icon = picture.clone().or_else(|| shell_icon(aumid));
     crate::diag::log(&format!(
         "notification from {app:?} ({aumid}): {} text line(s), {}",
@@ -418,6 +435,8 @@ mod tests {
         // The site line isn't shown, only used to recognize the site.
         assert_eq!(toast.texts, strings(&["Facebook", "Quynh Anh: hi & bye"]));
         assert_eq!(toast.site.as_deref(), Some("facebook.com"));
+        assert_eq!(toast.host.as_deref(), Some("www.facebook.com"));
+        assert_eq!(toast.profile.as_deref(), Some("Default"));
         assert_eq!(
             toast.icon,
             Some(PathBuf::from(r"C:\Users\me\AppData\Local\Brave\Notification Resources\abc.tmp"))

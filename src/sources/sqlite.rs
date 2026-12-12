@@ -18,6 +18,7 @@ const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x1;
+const SQLITE_OPEN_URI: c_int = 0x40;
 #[cfg(test)]
 const SQLITE_OPEN_READWRITE: c_int = 0x2;
 #[cfg(test)]
@@ -37,6 +38,13 @@ unsafe extern "system" {
         tail: *mut *const c_char,
     ) -> c_int;
     fn sqlite3_bind_int64(stmt: *mut Stmt, index: c_int, value: i64) -> c_int;
+    fn sqlite3_bind_text(
+        stmt: *mut Stmt,
+        index: c_int,
+        text: *const c_char,
+        bytes: c_int,
+        destructor: isize,
+    ) -> c_int;
     fn sqlite3_step(stmt: *mut Stmt) -> c_int;
     fn sqlite3_column_int64(stmt: *mut Stmt, column: c_int) -> i64;
     fn sqlite3_column_blob(stmt: *mut Stmt, column: c_int) -> *const c_void;
@@ -54,6 +62,26 @@ impl Db {
     /// Open an existing database without ever writing to it.
     pub fn open_read_only(path: &Path) -> Result<Db, String> {
         Self::open(path.to_str().ok_or("database path isn't valid Unicode")?, SQLITE_OPEN_READONLY)
+    }
+
+    /// Open a database another program keeps locked (a browser's history
+    /// or favicons), read-only and without taking any lock. A read can see
+    /// a half-written change and fail; callers treat that as "not found".
+    pub fn open_unlocked(path: &Path) -> Result<Db, String> {
+        let path = path.to_str().ok_or("database path isn't valid Unicode")?;
+        let mut uri = String::from("file:///");
+        for c in path.chars() {
+            match c {
+                '\\' => uri.push('/'),
+                ' ' => uri.push_str("%20"),
+                '%' => uri.push_str("%25"),
+                '#' => uri.push_str("%23"),
+                '?' => uri.push_str("%3F"),
+                c => uri.push(c),
+            }
+        }
+        uri.push_str("?immutable=1");
+        Self::open(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
     }
 
     fn open(path: &str, flags: c_int) -> Result<Db, String> {
@@ -81,7 +109,22 @@ impl Db {
 
     /// Run `sql`, with `?1` bound to `param` if given, calling `each` for
     /// every row.
-    pub fn query(&self, sql: &str, param: Option<i64>, mut each: impl FnMut(&Row)) -> Result<(), String> {
+    pub fn query(&self, sql: &str, param: Option<i64>, each: impl FnMut(&Row)) -> Result<(), String> {
+        self.run(sql, |stmt| if let Some(value) = param {
+            unsafe { sqlite3_bind_int64(stmt, 1, value) };
+        }, each)
+    }
+
+    /// Run `sql` with `?1` bound to the text `param`.
+    pub fn query_text(&self, sql: &str, param: &str, each: impl FnMut(&Row)) -> Result<(), String> {
+        // SQLITE_TRANSIENT: SQLite copies the text before this returns.
+        const TRANSIENT: isize = -1;
+        self.run(sql, |stmt| unsafe {
+            sqlite3_bind_text(stmt, 1, param.as_ptr() as *const c_char, param.len() as c_int, TRANSIENT);
+        }, each)
+    }
+
+    fn run(&self, sql: &str, bind: impl FnOnce(*mut Stmt), mut each: impl FnMut(&Row)) -> Result<(), String> {
         let sql = CString::new(sql).map_err(|e| e.to_string())?;
         let mut stmt = std::ptr::null_mut();
         let rc = unsafe { sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
@@ -89,9 +132,7 @@ impl Db {
             return Err(self.error());
         }
         let row = Row(stmt);
-        if let Some(value) = param {
-            unsafe { sqlite3_bind_int64(stmt, 1, value) };
-        }
+        bind(stmt);
         loop {
             match unsafe { sqlite3_step(stmt) } {
                 SQLITE_ROW => each(&row),
@@ -156,9 +197,34 @@ mod tests {
     }
 
     #[test]
+    fn binds_text() {
+        let db = Db::memory();
+        db.exec("CREATE TABLE t (url TEXT, title TEXT); INSERT INTO t VALUES ('https://a.com/', 'Café ünï'), ('https://b.com/', 'B')");
+        let mut url = Vec::new();
+        db.query_text("SELECT url FROM t WHERE title = ?1", "Café ünï", |r| url = r.bytes(0).to_vec()).unwrap();
+        assert_eq!(url, b"https://a.com/");
+    }
+
+    #[test]
     fn bad_sql_is_an_error() {
         let db = Db::memory();
         assert!(db.query("SELECT nope FROM nowhere", None, |_| {}).unwrap_err().contains("no such table"));
+    }
+
+    #[test]
+    fn opens_a_file_with_spaces_unlocked() {
+        let dir = std::env::temp_dir().join(format!("island sqlite #{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("my db.sqlite");
+        {
+            let name = path.to_str().unwrap();
+            let db = Db::open(name, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE).unwrap();
+            db.exec("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (7)");
+        }
+        let mut n = 0;
+        Db::open_unlocked(&path).unwrap().query("SELECT n FROM t", None, |r| n = r.int(0)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(n, 7);
     }
 
     #[test]

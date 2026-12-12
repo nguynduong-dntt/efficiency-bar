@@ -230,7 +230,7 @@ fn read_info(s: &Session, cache: &mut ArtCache) -> windows::core::Result<MediaIn
     }
     if cache.art.is_none() && cache.attempts < ART_RETRIES {
         cache.attempts += 1;
-        cache.art = load_art(&props);
+        cache.art = site_art(&app_id, &title, &artist).or_else(|| load_art(&props));
     }
 
     Ok(MediaInfo {
@@ -271,6 +271,17 @@ fn read_timeline(s: &Session, playing: bool) -> Option<Timeline> {
         position += ticks(filetime_now() - updated);
     }
     Some(Timeline { position: position.min(end), end, sampled: Instant::now() })
+}
+
+/// A page with no media info of its own (a Facebook video) reaches Windows
+/// as just its page title, with no artist, and the browser's logo as art.
+/// Show the site's icon instead, when the browser's history and favicons
+/// have it. Pages that do describe their media (YouTube) keep their art.
+fn site_art(app_id: &str, title: &str, artist: &str) -> Option<(Art, Rgba)> {
+    if !artist.trim().is_empty() || !super::site_icons::is_browser(app_id) {
+        return None;
+    }
+    super::site_icons::for_title(app_id, title)
 }
 
 fn load_art(props: &Properties) -> Option<(Art, Rgba)> {
