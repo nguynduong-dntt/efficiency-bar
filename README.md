@@ -106,9 +106,10 @@ Efficiency Bar runs entirely on your PC. It makes no network connections and col
 nothing. Notifications and media info are read only to be displayed, and never
 changed or deleted.
 
-To show a website's icon on media and notifications from Brave, Chrome, Edge
-or Vivaldi, it looks up that one site in the browser's own favicon store, and
-finds which site a page title belongs to in the browser's history. Both are
+To show a website's icon on media and notifications from Chromium browsers
+(Brave, Chrome, Edge, Opera, Cốc Cốc, Vivaldi…), it looks up that one site in
+the browsers' own favicon stores, and finds which site a page title belongs to
+in their history. Both are
 read on your PC, read-only, and nothing from them is saved or sent anywhere.
 
 ## Build from source

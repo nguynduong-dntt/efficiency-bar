@@ -157,15 +157,16 @@ fn check(
     })?;
     *last = newest;
     for (_, aumid, payload) in rows {
-        let app = names.entry(aumid.clone()).or_insert_with(|| app_name(&aumid)).clone();
         let Some(toast) = parse_toast(&String::from_utf8_lossy(&payload)) else { continue };
+        let id = shown_id(&aumid, toast.browser.as_deref());
+        let app = names.entry(id.clone()).or_insert_with(|| app_name(&id)).clone();
         if let Some(site) = &toast.site {
             if bursts.repeat(&aumid, site, Instant::now()) {
                 crate::diag::log(&format!("folded a second notification from {site} into the one just before it"));
                 continue;
             }
         }
-        let Some(notice) = read(&aumid, app, toast) else { continue };
+        let Some(notice) = read(&id, app, toast) else { continue };
         if out.send(notice).is_err() {
             return Ok(false);
         }
@@ -213,6 +214,9 @@ struct Toast {
     /// it came from, to find the site's icon when the toast has none.
     host: Option<String>,
     profile: Option<String>,
+    /// The sending browser's own app ID, from the same launch argument
+    /// ("Brave", "MSEdge").
+    browser: Option<String>,
 }
 
 fn parse_toast(xml: &str) -> Option<Toast> {
@@ -248,8 +252,9 @@ fn parse_toast(xml: &str) -> Option<Toast> {
         .find_map(|f| super::site_icons::host_of(f))
         .map(str::to_string)
         .or_else(|| site.clone());
-    let profile = launch.get(2).filter(|p| launch.len() > 5 && !p.is_empty()).map(|p| p.to_string());
-    Some(Toast { texts, site, icon, host, profile })
+    let field = |i: usize| launch.get(i).filter(|f| launch.len() > 5 && !f.is_empty()).map(|f| f.to_string());
+    let (profile, browser) = (field(2), field(3));
+    Some(Toast { texts, site, icon, host, profile, browser })
 }
 
 /// A toast image's `src` as a local file path. Web and package (`ms-appx:`)
@@ -307,9 +312,37 @@ fn load_icon(path: &Path) -> Option<Art> {
     decode_bytes(&std::fs::read(path).ok()?).map(|(art, _)| art)
 }
 
-/// An app's name as the Start menu shows it ("Brave", "Discord"), falling
-/// back to its AppUserModelID.
+/// An app's name as the Start menu shows it ("Brave", "Discord"), or else
+/// its ID.
 fn app_name(aumid: &str) -> String {
+    start_menu_name(aumid).unwrap_or_else(|| aumid.to_string())
+}
+
+/// The ID to name, draw and open a notification's app by. Usually its own,
+/// but the Start menu doesn't list Edge's per-site IDs
+/// ("Microsoft.MicrosoftEdge.Stable_…!https://…"), and Windows then hands
+/// back a blank-page icon rather than failing. For those, use the browser ID
+/// the toast's launch argument names ("MSEdge"), or the package's main app.
+fn shown_id(aumid: &str, browser: Option<&str>) -> String {
+    if start_menu_name(aumid).is_some() {
+        return aumid.to_string();
+    }
+    browser
+        .map(str::to_string)
+        .into_iter()
+        .chain(package_main_app(aumid))
+        .find(|id| start_menu_name(id).is_some())
+        .unwrap_or_else(|| aumid.to_string())
+}
+
+/// For a packaged app's ID ("<package family>!<app>"), the package's usual
+/// main app, "<package family>!App".
+fn package_main_app(aumid: &str) -> Option<String> {
+    let (family, app) = aumid.split_once('!')?;
+    (app != "App" && !family.is_empty()).then(|| format!("{family}!App"))
+}
+
+fn start_menu_name(aumid: &str) -> Option<String> {
     let name = unsafe {
         let path = HSTRING::from(format!("shell:AppsFolder\\{aumid}"));
         SHCreateItemFromParsingName::<_, _, IShellItem>(&path, None)
@@ -321,7 +354,7 @@ fn app_name(aumid: &str) -> String {
                 name
             })
     };
-    name.filter(|n| !n.is_empty()).unwrap_or_else(|| aumid.to_string())
+    name.filter(|n| !n.is_empty())
 }
 
 /// An app's icon as the Start menu shows it, via `shell:AppsFolder\<AUMID>`.
@@ -437,6 +470,7 @@ mod tests {
         assert_eq!(toast.site.as_deref(), Some("facebook.com"));
         assert_eq!(toast.host.as_deref(), Some("www.facebook.com"));
         assert_eq!(toast.profile.as_deref(), Some("Default"));
+        assert_eq!(toast.browser.as_deref(), Some("Brave"));
         assert_eq!(
             toast.icon,
             Some(PathBuf::from(r"C:\Users\me\AppData\Local\Brave\Notification Resources\abc.tmp"))
@@ -514,6 +548,31 @@ mod tests {
         println!("LIVE: app={:?} body={:?} icon={:?}", n.app, n.body, icon);
         if let Ok(more) = rx.recv_timeout(Duration::from_secs(3)) {
             println!("LIVE: a second one also arrived: {:?}", more.body);
+        }
+    }
+
+    #[test]
+    fn unlisted_package_ids_fall_back_to_the_main_app() {
+        assert_eq!(
+            package_main_app("Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!http://localhost:8765/").as_deref(),
+            Some("Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!App")
+        );
+        assert_eq!(package_main_app("Microsoft.ScreenSketch_8wekyb3d8bbwe!App"), None);
+        assert_eq!(package_main_app("Brave"), None);
+    }
+
+    /// Manual check of app names and icons from this PC's Start menu:
+    /// `cargo test live_app_names -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_app_names() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let edge_site = "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!http://localhost:8765/";
+        for (id, browser) in [("Brave", Some("Brave")), (edge_site, Some("MSEdge")), (edge_site, None)] {
+            let shown = shown_id(id, browser);
+            println!("LIVE: {id} (browser {browser:?}) -> {shown:?}, {:?}, icon {}", app_name(&shown), shell_icon(&shown).is_some());
         }
     }
 
